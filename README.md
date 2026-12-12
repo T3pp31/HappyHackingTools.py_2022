@@ -70,14 +70,11 @@ The owner of this repository assumes no responsibility whatsoever.
 ```
 HappyHackingTools.py_2022/
 ├── src/                          # フロントエンド (React/TypeScript)
-│   ├── components/               # UI コンポーネント
-│   │   ├── ArpSpoof/
-│   │   ├── Binary/
-│   │   ├── Ctf/
-│   │   ├── LanScan/
+│   ├── components/               # 共通 UI コンポーネント
 │   │   ├── Layout/
-│   │   ├── PortScan/
 │   │   └── common/
+│   ├── features/
+│   │   └── ctf/                  # CTF 解法ロジック (変換・検出・Writeup等)
 │   ├── pages/                    # ページコンポーネント
 │   ├── config/                   # フロントエンド設定 (defaults.ts)
 │   ├── hooks/                    # カスタム React フック
@@ -96,6 +93,8 @@ HappyHackingTools.py_2022/
 │   │   └── default.toml          # デフォルト設定ファイル
 │   ├── capabilities/             # Tauri v2 権限設定
 │   └── tauri.conf.json           # Tauri 設定
+├── tools/
+│   └── windows-bootstrapper/     # Windows 向けインストーラー取得・起動ツール
 ├── tests/                        # Vitest / node:test / 補助検証テスト
 ├── docs/                         # 補足ドキュメント
 ├── scripts/                      # ビルドスクリプト
@@ -191,6 +190,13 @@ Npcap SDK は以下のいずれかの方法で配置してください。
 | `[feature_flags]` | `prefer_rust_implementation` | Rust 実装を優先するか |
 | `[paths]` | `pcap_output_dir` | キャプチャファイル出力先 |
 | `[paths]` | `pcap_filename` | キャプチャファイル名 |
+| `[binary]` | `max_read_bytes` | バイナリ解析時の最大読み込みバイト数 |
+| `[binary]` | `hex_dump_bytes` | 16 進ダンプ表示の最大バイト数 |
+| `[binary]` | `decoded_text_max_chars` | デコード文字列表示の最大文字数 |
+| `[binary]` | `max_strings` | 抽出する文字列の最大件数 |
+| `[binary]` | `min_string_len` | 抽出対象とする最小文字列長 |
+| `[binary]` | `magic_bytes_len` | 先頭マジックバイトの取得長 |
+| `[binary]` | `max_flag_candidates` | 抽出する flag 候補の最大件数 |
 
 ## セキュリティ設定変更後の確認手順
 
@@ -207,5 +213,5 @@ Npcap SDK は以下のいずれかの方法で配置してください。
 6. 開発者ツールの Console に CSP 違反エラーが継続的に出ていないことを確認する。
 
 補足:
-- 現在の権限は `core:default`、`dialog:allow-open`、`shell:allow-open` のみを許可し、`fs:default` など広い権限は付与しない構成です。
+- 現在の権限は `core:default`、`dialog:allow-open`、`dialog:allow-save`、`shell:allow-open` のみを許可し、`fs:default` など広い権限は付与しない構成です。
 - 外部リンク導線は Npcap ダイアログに限定し、`shell.open` は `https://npcap.com/#download` のみ許可する設定です。

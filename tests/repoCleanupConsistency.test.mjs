@@ -29,6 +29,12 @@ describe("Repository cleanup consistency", () => {
     assert.equal(existsSync(resolve(ROOT, ".python-version")), false);
   });
 
+  it("未使用の Vite 初期テンプレート残骸が残っていないこと", () => {
+    assert.equal(existsSync(resolve(ROOT, "src", "App.css")), false);
+    assert.equal(existsSync(resolve(ROOT, "src", "index.css")), false);
+    assert.equal(existsSync(resolve(ROOT, "src", "assets", "react.svg")), false);
+  });
+
   it("リポジトリ内に Python ファイルが残っていないこと", () => {
     assert.deepEqual(collectPythonFiles(), []);
   });
