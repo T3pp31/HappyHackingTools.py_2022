@@ -109,7 +109,7 @@ HappyHackingTools.py_2022/
 
 ### 開発時の要件
 
-- **Node.js** (npm が利用可能であること)
+- **Node.js** 22.12.0 以上 (npm が利用可能であること)
 - **Rust** (Edition 2021, MSRV 1.77.2 以上)
 - **Npcap** (Windows でパケットキャプチャ機能を使用する場合)
   - Npcap 本体: https://npcap.com/#download
