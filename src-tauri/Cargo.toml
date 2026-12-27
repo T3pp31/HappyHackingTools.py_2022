@@ -40,3 +40,4 @@ default-net = "0.22"
 directories = "6"
 pcap = "2"
 openssl = "0.10"
+keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }

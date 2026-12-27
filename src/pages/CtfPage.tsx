@@ -1,6 +1,7 @@
 import React, { useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { save } from "@tauri-apps/plugin-dialog";
+import { CtfAgentPanel } from "../components/ctf/CtfAgentPanel";
 import { CTF_DETECTORS } from "../features/ctf/detectors";
 import { DEFAULT_FLAG_PATTERNS } from "../features/ctf/flagPatterns";
 import {
@@ -144,6 +145,19 @@ export const CtfPage: React.FC = () => {
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const analysis = useMemo(() => analyzeCtfInput(input), [input]);
+  const agentCandidateGroups = useMemo(() => {
+    const groups = candidateGroups.map((group) => ({
+      kind: group.title,
+      values: analysis[group.kind].map((candidate) => candidate.value),
+    }));
+    if (result && result.flagCandidates.length > 0) {
+      groups.unshift({
+        kind: "変換結果のflag候補",
+        values: result.flagCandidates.map((candidate) => candidate.value),
+      });
+    }
+    return groups;
+  }, [analysis, result]);
   const markdownPreview = useMemo(
     () => generateCtfWriteupMarkdown(workspace),
     [workspace],
@@ -417,6 +431,27 @@ export const CtfPage: React.FC = () => {
           )}
           {copyMessage && <p style={accentMessageStyle}>{copyMessage}</p>}
         </section>
+
+        <CtfAgentPanel
+          workspace={workspace}
+          inputText={input}
+          detectedCandidates={agentCandidateGroups}
+          latestTransformName={result?.name ?? null}
+          latestTransformOutput={result?.output ?? null}
+          onSelectTransform={(transformId) => setSelectedTransform(transformId)}
+          onRecordAdvice={(entry) => {
+            const operation = createCtfOperation({
+              name: entry.name,
+              inputSummary: summarizeText(entry.inputSummary),
+              outputSummary: summarizeText(entry.outputSummary),
+              status: "success",
+              notes: entry.notes,
+            });
+            setWorkspace((currentWorkspace) =>
+              appendCtfOperation(currentWorkspace, operation),
+            );
+          }}
+        />
 
         <section style={cardStyle}>
           <h3 style={sectionHeadingStyle}>Operation Memo</h3>

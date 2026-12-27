@@ -127,3 +127,76 @@ export interface ScanProgress {
   total: number;
   message: string;
 }
+
+export interface AgentSettingsStatus {
+  base_url: string;
+  model: string;
+  has_api_key: boolean;
+  api_key_hint: string | null;
+  storage_backend: string;
+}
+
+export interface CtfAgentTransformOption {
+  id: string;
+  label: string;
+  category: string;
+  description: string;
+}
+
+export interface CtfAgentCandidateGroup {
+  kind: string;
+  values: string[];
+}
+
+export interface CtfAgentOperationSummary {
+  name: string;
+  status: string;
+  input_summary: string;
+  output_summary: string;
+  notes: string;
+}
+
+export interface CtfAgentMessage {
+  role: "user" | "assistant";
+  content: string;
+}
+
+export interface CtfAgentContext {
+  challenge_name: string;
+  category: string | null;
+  notes: string;
+  input_text: string;
+  latest_transform_name: string | null;
+  latest_transform_output: string | null;
+  detected_candidates: CtfAgentCandidateGroup[];
+  recent_operations: CtfAgentOperationSummary[];
+  available_transforms: CtfAgentTransformOption[];
+}
+
+export interface CtfAgentRequest {
+  prompt: string;
+  context: CtfAgentContext;
+  history: CtfAgentMessage[];
+  expected_base_url: string;
+}
+
+export interface SuggestedTransform {
+  transform_id: string | null;
+  label: string;
+  reason: string;
+}
+
+export interface FlagInterpretation {
+  candidate: string;
+  assessment: string;
+}
+
+export interface CtfAgentResponse {
+  model: string;
+  summary: string;
+  suggested_transforms: SuggestedTransform[];
+  next_steps: string[];
+  flag_interpretations: FlagInterpretation[];
+  notes_for_writeup: string;
+  raw_reply: string;
+}
