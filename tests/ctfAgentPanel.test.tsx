@@ -553,4 +553,58 @@ describe("CtfAgentPanel", () => {
     expect(await screen.findByText("応答完了")).toBeTruthy();
     expect(promptBox.value).toBe("最初の質問 + 追記中の次の質問");
   });
+
+  it("React.StrictMode下でもENDPOINT_MISMATCH後に設定再読込とエラー表示が復旧すること", async () => {
+    const initialSettings = {
+      base_url: "http://localhost:11434/v1",
+      model: "llama3.1",
+      has_api_key: false,
+      api_key_hint: null,
+      storage_backend: "none",
+    };
+    const updatedSettings = {
+      base_url: "https://api.openai.com/v1",
+      model: "gpt-4o-mini",
+      has_api_key: true,
+      api_key_hint: "sk-...4321",
+      storage_backend: "os-keyring",
+    };
+    let mismatchTriggered = false;
+    mockInvoke.mockImplementation(async (command: string) => {
+      if (command === "get_agent_settings") {
+        return mismatchTriggered ? updatedSettings : initialSettings;
+      }
+      if (command === "ask_ctf_agent") {
+        mismatchTriggered = true;
+        throw "Agent error: [ENDPOINT_MISMATCH] 表示中の接続先が最新の保存設定と一致しません。";
+      }
+      throw new Error(`unexpected command: ${command}`);
+    });
+
+    render(
+      <React.StrictMode>
+        <CtfAgentPanel
+          workspace={createCtfWorkspace("StrictMode CTF")}
+          inputText="sample"
+          detectedCandidates={[]}
+          latestTransformName={null}
+          latestTransformOutput={null}
+          onSelectTransform={vi.fn()}
+          onRecordAdvice={vi.fn()}
+        />
+      </React.StrictMode>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText(/ローカルエンドポイント/)).toBeTruthy();
+    });
+
+    fireEvent.change(screen.getByLabelText("AIへの相談内容"), {
+      target: { value: "StrictModeテスト" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "AIに相談" }));
+
+    expect(await screen.findByText(/外部プロバイダー .* へ送信します/)).toBeTruthy();
+    expect(screen.getByText(/ENDPOINT_MISMATCH/)).toBeTruthy();
+  });
 });

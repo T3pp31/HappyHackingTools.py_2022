@@ -200,6 +200,7 @@ export const CtfAgentPanel: React.FC<CtfAgentPanelProps> = ({
 
   useEffect(() => {
     let active = true;
+    isMountedRef.current = true;
     invoke<AgentSettingsStatus>("get_agent_settings")
       .then((loaded) => {
         if (!active) return;
