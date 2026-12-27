@@ -115,6 +115,8 @@ impl AgentSettingsStore {
     ) -> Result<AgentSettingsStatus, AppError> {
         let validated_url = validate_base_url(base_url)?;
         let validated_model = validate_model(model)?;
+        let previous_settings = self.load_persisted_settings()?;
+        let origin_changed = !same_endpoint_origin(&previous_settings.base_url, &validated_url);
 
         self.ensure_config_dir()?;
         let persisted = PersistedSettings {
@@ -125,11 +127,11 @@ impl AgentSettingsStore {
             .map_err(|err| AppError::Config(format!("設定のシリアライズに失敗しました: {}", err)))?;
         fs::write(self.settings_path(), serialized)?;
 
-        if let Some(raw_key) = api_key {
-            let trimmed_key = raw_key.trim();
-            if !trimmed_key.is_empty() {
-                self.store_api_key(trimmed_key)?;
-            }
+        let trimmed_key = api_key.map(str::trim).filter(|key| !key.is_empty());
+        if let Some(new_key) = trimmed_key {
+            self.store_api_key(new_key)?;
+        } else if origin_changed {
+            self.remove_api_key_from_all_backends()?;
         }
 
         self.get_status()
@@ -334,8 +336,19 @@ pub fn validate_base_url(input: &str) -> Result<String, AppError> {
         )
     })?;
 
+    let host = parsed.host_str().ok_or_else(|| {
+        AppError::Agent("Provider Endpoint にホスト名が含まれていません。".to_string())
+    })?;
+
     match parsed.scheme() {
-        "http" | "https" => {}
+        "https" => {}
+        "http" if is_loopback_host(host) => {}
+        "http" => {
+            return Err(AppError::Agent(
+                "リモート接続先には https:// を使用してください（http:// は localhost / 127.0.0.1 / ::1 のみ許可されます）。"
+                    .to_string(),
+            ));
+        }
         _ => {
             return Err(AppError::Agent(
                 "Provider Endpoint は http:// または https:// のみ対応しています。".to_string(),
@@ -343,13 +356,25 @@ pub fn validate_base_url(input: &str) -> Result<String, AppError> {
         }
     }
 
-    if parsed.host_str().is_none() {
-        return Err(AppError::Agent(
-            "Provider Endpoint にホスト名が含まれていません。".to_string(),
-        ));
-    }
-
     Ok(trimmed.trim_end_matches('/').to_string())
+}
+
+pub fn is_loopback_host(host: &str) -> bool {
+    matches!(
+        host.to_ascii_lowercase().as_str(),
+        "localhost" | "127.0.0.1" | "::1" | "[::1]"
+    )
+}
+
+fn same_endpoint_origin(left: &str, right: &str) -> bool {
+    let (Ok(l), Ok(r)) = (reqwest::Url::parse(left), reqwest::Url::parse(right)) else {
+        return false;
+    };
+    l.scheme() == r.scheme()
+        && l.host_str()
+            .map(|h| h.to_ascii_lowercase())
+            == r.host_str().map(|h| h.to_ascii_lowercase())
+        && l.port_or_known_default() == r.port_or_known_default()
 }
 
 pub fn validate_model(input: &str) -> Result<String, AppError> {
@@ -474,7 +499,7 @@ mod tests {
     }
 
     #[test]
-    fn validate_base_url_accepts_http_and_https_and_rejects_others() {
+    fn validate_base_url_accepts_https_and_local_http_and_rejects_remote_http() {
         assert_eq!(
             validate_base_url("https://api.openai.com/v1/").unwrap(),
             "https://api.openai.com/v1"
@@ -483,8 +508,33 @@ mod tests {
             validate_base_url("http://localhost:11434/v1").unwrap(),
             "http://localhost:11434/v1"
         );
+        assert_eq!(
+            validate_base_url("http://127.0.0.1:8000/v1").unwrap(),
+            "http://127.0.0.1:8000/v1"
+        );
+        assert!(validate_base_url("http://api.example.com/v1").is_err());
         assert!(validate_base_url("file:///etc/passwd").is_err());
         assert!(validate_base_url("").is_err());
+    }
+
+    #[test]
+    fn switching_endpoint_origin_without_new_key_clears_previous_api_key() {
+        let dir = create_temp_dir("origin-switch");
+        let store = AgentSettingsStore::with_config_dir(dir.clone(), AgentConfig::default(), false);
+
+        store
+            .save_settings("https://api.openai.com/v1", "gpt-4o-mini", Some("sk-openai-1234567890"))
+            .unwrap();
+        assert!(store.get_status().unwrap().has_api_key);
+
+        // Switching to a different provider origin without supplying a new key clears the old key
+        let switched = store
+            .save_settings("https://other-provider.example/v1", "other-model", None)
+            .unwrap();
+        assert!(!switched.has_api_key);
+        assert_eq!(store.load_runtime_credentials().unwrap().api_key, None);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
