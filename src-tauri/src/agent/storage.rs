@@ -8,6 +8,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const KEYRING_SERVICE: &str = "com.happyhackingtools.app";
 const KEYRING_ACCOUNT: &str = "llm_api_key";
@@ -16,6 +17,16 @@ const LEGACY_ENCRYPTED_SECRET_FILENAME: &str = "agent-secret.enc";
 const LEGACY_ENCRYPTION_KEY_FILENAME: &str = "agent-secret.key";
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+static INSTANCE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn generate_instance_id() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = INSTANCE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("{}-{}-{}", std::process::id(), nanos, seq)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AgentSettingsStatus {
@@ -58,11 +69,14 @@ struct PersistedSettings {
     model: String,
     #[serde(default)]
     api_key_backend: StoredKeyBackend,
+    #[serde(default)]
+    session_id: Option<String>,
 }
 
 #[derive(Debug, Default)]
 struct SessionSecretState {
     session_api_key: Option<String>,
+    session_base_url: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -133,6 +147,7 @@ pub struct AgentSettingsStore {
     config_dir: PathBuf,
     defaults: AgentConfig,
     keyring: Box<dyn KeyringBackend>,
+    instance_id: String,
     state: Mutex<SessionSecretState>,
 }
 
@@ -147,6 +162,7 @@ impl AgentSettingsStore {
             config_dir: project_dirs.config_dir().to_path_buf(),
             defaults,
             keyring: Box::new(OsKeyringBackend),
+            instance_id: generate_instance_id(),
             state: Mutex::new(SessionSecretState::default()),
         })
     }
@@ -161,6 +177,7 @@ impl AgentSettingsStore {
             config_dir,
             defaults,
             keyring,
+            instance_id: generate_instance_id(),
             state: Mutex::new(SessionSecretState::default()),
         }
     }
@@ -194,6 +211,7 @@ impl AgentSettingsStore {
         self.ensure_config_dir()?;
 
         let previous_session_key = guard.session_api_key.clone();
+        let previous_session_base_url = guard.session_base_url.clone();
         let previous_keyring_key =
             if previous_settings.api_key_backend == StoredKeyBackend::OsKeyring {
                 self.keyring.get_secret().ok().flatten()
@@ -201,11 +219,12 @@ impl AgentSettingsStore {
                 None
             };
 
-        let next_backend = if let Some(new_key) = trimmed_key {
+        let (next_backend, next_session_id) = if let Some(new_key) = trimmed_key {
             match self.keyring.set_secret(new_key) {
                 Ok(()) => {
                     guard.session_api_key = None;
-                    StoredKeyBackend::OsKeyring
+                    guard.session_base_url = None;
+                    (StoredKeyBackend::OsKeyring, None)
                 }
                 Err(_) => {
                     if previous_settings.api_key_backend == StoredKeyBackend::OsKeyring {
@@ -217,7 +236,11 @@ impl AgentSettingsStore {
                         })?;
                     }
                     guard.session_api_key = Some(new_key.to_string());
-                    StoredKeyBackend::SessionMemory
+                    guard.session_base_url = Some(validated_url.clone());
+                    (
+                        StoredKeyBackend::SessionMemory,
+                        Some(self.instance_id.clone()),
+                    )
                 }
             }
         } else if origin_changed {
@@ -230,15 +253,26 @@ impl AgentSettingsStore {
                 })?;
             }
             guard.session_api_key = None;
-            StoredKeyBackend::None
+            guard.session_base_url = None;
+            (StoredKeyBackend::None, None)
+        } else if previous_settings.api_key_backend == StoredKeyBackend::SessionMemory
+            && previous_settings.session_id.as_deref() != Some(self.instance_id.as_str())
+        {
+            guard.session_api_key = None;
+            guard.session_base_url = None;
+            (StoredKeyBackend::None, None)
         } else {
-            previous_settings.api_key_backend
+            (
+                previous_settings.api_key_backend,
+                previous_settings.session_id.clone(),
+            )
         };
 
         let persisted = PersistedSettings {
             base_url: validated_url,
             model: validated_model,
             api_key_backend: next_backend,
+            session_id: next_session_id,
         };
         let serialized = serde_json::to_string_pretty(&persisted).map_err(|err| {
             AppError::Config(format!("設定のシリアライズに失敗しました: {}", err))
@@ -249,6 +283,7 @@ impl AgentSettingsStore {
         {
             // Roll back secret state to avoid partial persistence
             guard.session_api_key = previous_session_key;
+            guard.session_base_url = previous_session_base_url;
             if next_backend == StoredKeyBackend::OsKeyring
                 || previous_settings.api_key_backend == StoredKeyBackend::OsKeyring
             {
@@ -278,16 +313,19 @@ impl AgentSettingsStore {
             })?;
         }
         guard.session_api_key = None;
+        guard.session_base_url = None;
         self.remove_legacy_secret_files()?;
 
         if self.settings_path().exists() && persisted.api_key_backend != StoredKeyBackend::None {
             persisted.api_key_backend = StoredKeyBackend::None;
+            persisted.session_id = None;
             let serialized = serde_json::to_string_pretty(&persisted).map_err(|err| {
                 AppError::Config(format!("設定のシリアライズに失敗しました: {}", err))
             })?;
             write_file_atomic_restrictive(&self.settings_path(), serialized.as_bytes())?;
         } else {
             persisted.api_key_backend = StoredKeyBackend::None;
+            persisted.session_id = None;
         }
 
         self.build_status_locked(&persisted, &guard)
@@ -306,6 +344,7 @@ impl AgentSettingsStore {
             })?;
         }
         guard.session_api_key = None;
+        guard.session_base_url = None;
         self.remove_legacy_secret_files()?;
 
         let path = self.settings_path();
@@ -333,6 +372,7 @@ impl AgentSettingsStore {
             base_url: self.defaults.default_base_url.clone(),
             model: self.defaults.default_model.clone(),
             api_key_backend: StoredKeyBackend::None,
+            session_id: None,
         }
     }
 
@@ -380,6 +420,7 @@ impl AgentSettingsStore {
                 parsed.model
             },
             api_key_backend: parsed.api_key_backend,
+            session_id: parsed.session_id,
         })
     }
 
@@ -398,6 +439,16 @@ impl AgentSettingsStore {
                 ))),
             },
             StoredKeyBackend::SessionMemory => {
+                let same_instance =
+                    persisted.session_id.as_deref() == Some(self.instance_id.as_str());
+                let same_origin = guard
+                    .session_base_url
+                    .as_deref()
+                    .map(|saved_url| same_endpoint_origin(saved_url, &persisted.base_url))
+                    .unwrap_or(false);
+                if !same_instance || !same_origin {
+                    return Ok((None, "none".to_string()));
+                }
                 match guard
                     .session_api_key
                     .as_deref()
@@ -892,6 +943,50 @@ mod tests {
         );
         assert!(err.is_err());
         assert_eq!(kr_state.lock().unwrap().secret, None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multi_instance_session_memory_never_sends_old_key_to_new_provider() {
+        let dir = create_temp_dir("multi-instance");
+        let store_a = AgentSettingsStore::with_backend(
+            dir.clone(),
+            AgentConfig::default(),
+            Box::new(MockKeyring::unavailable()),
+        );
+        let store_b = AgentSettingsStore::with_backend(
+            dir.clone(),
+            AgentConfig::default(),
+            Box::new(MockKeyring::unavailable()),
+        );
+
+        store_a
+            .save_settings(
+                "https://provider-a.example/v1",
+                "model-a",
+                Some("sk-provider-a-secret-1111"),
+            )
+            .unwrap();
+        assert_eq!(
+            store_a.load_runtime_credentials().unwrap().api_key.as_deref(),
+            Some("sk-provider-a-secret-1111")
+        );
+
+        // Instance B changes endpoint and saves its own session-memory key
+        store_b
+            .save_settings(
+                "https://provider-b.example/v1",
+                "model-b",
+                Some("sk-provider-b-secret-2222"),
+            )
+            .unwrap();
+
+        // Instance A sees provider-b on disk, and MUST NOT reuse its stale provider-a memory key
+        let creds_a = store_a.load_runtime_credentials().unwrap();
+        assert_eq!(creds_a.base_url, "https://provider-b.example/v1");
+        assert_eq!(creds_a.api_key, None);
+        assert!(!store_a.get_status().unwrap().has_api_key);
 
         let _ = fs::remove_dir_all(&dir);
     }
