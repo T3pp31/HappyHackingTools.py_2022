@@ -7,6 +7,13 @@ use std::time::Duration;
 const MAX_HISTORY_MESSAGES: usize = 16;
 const MAX_RESPONSE_BODY_BYTES: usize = 2 * 1024 * 1024;
 
+pub fn build_agent_http_client() -> Result<Client, AppError> {
+    Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|err| AppError::Agent(format!("HTTPクライアントの初期化に失敗しました: {}", err)))
+}
+
 const SYSTEM_PROMPT: &str = r#"あなたは HappyHackingTools に組み込まれた Local-first CTF 解析アシスタントです。
 必ず日本語で回答してください。
 
@@ -511,6 +518,12 @@ pub async fn ask_ctf_agent(
     })?;
 
     let status = response.status();
+    if status.is_redirection() {
+        return Err(AppError::Agent(format!(
+            "LLM API がリダイレクト (HTTP {}) を返しました。セキュリティ保護のためリダイレクト先へは送信しません。最終的なエンドポイント URL を設定してください。",
+            status.as_u16()
+        )));
+    }
     let body_text = read_response_body_limited(response, MAX_RESPONSE_BODY_BYTES).await?;
 
     if !status.is_success() {
@@ -995,5 +1008,58 @@ mod tests {
             let _ = server.await;
             assert!(err.contains("レスポンスサイズが上限"));
         }
+    }
+
+    #[tokio::test]
+    async fn ask_ctf_agent_does_not_follow_redirects() {
+        let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        let target_hit = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let target_hit_clone = std::sync::Arc::clone(&target_hit);
+
+        let target_server = tokio::spawn(async move {
+            if let Ok(Ok((mut socket, _))) =
+                tokio::time::timeout(Duration::from_millis(300), target_listener.accept()).await
+            {
+                target_hit_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = socket.read(&mut buf).await;
+            }
+        });
+
+        let redirect_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redirect_addr = redirect_listener.local_addr().unwrap();
+        let redirect_server = tokio::spawn(async move {
+            let (mut socket, _) = redirect_listener.accept().await.unwrap();
+            let mut buffer = vec![0u8; 8192];
+            let _ = socket.read(&mut buffer).await.unwrap();
+            let http_response = format!(
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{}/v1/chat/completions\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                target_addr
+            );
+            socket.write_all(http_response.as_bytes()).await.unwrap();
+        });
+
+        let client = build_agent_http_client().unwrap();
+        let creds = RuntimeAgentCredentials {
+            base_url: format!("http://{}/v1", redirect_addr),
+            model: "mock".to_string(),
+            api_key: Some("sk-secret-redirect-test-1234".to_string()),
+        };
+        let request = CtfAgentRequest {
+            prompt: "秘密の相談".to_string(),
+            context: CtfAgentContext::default(),
+            history: vec![],
+        };
+
+        let err = ask_ctf_agent(&client, &creds, &request, 5_000, 8_000)
+            .await
+            .unwrap_err()
+            .to_string();
+        redirect_server.await.unwrap();
+        target_server.await.unwrap();
+
+        assert!(err.contains("リダイレクト"));
+        assert!(!target_hit.load(std::sync::atomic::Ordering::SeqCst));
     }
 }

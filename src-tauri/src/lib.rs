@@ -5,6 +5,7 @@ mod error;
 mod network;
 mod utils;
 
+use agent::client::build_agent_http_client;
 use agent::storage::AgentSettingsStore;
 use config::AppConfig;
 use std::sync::Arc;
@@ -21,6 +22,7 @@ pub struct ArpSpoofRuntimeState {
 pub struct AppState {
     pub config: AppConfig,
     pub http_client: reqwest::Client,
+    pub agent_http_client: reqwest::Client,
     pub arp_spoof_state: Arc<Mutex<ArpSpoofRuntimeState>>,
     pub agent_store: Result<AgentSettingsStore, String>,
 }
@@ -28,11 +30,14 @@ pub struct AppState {
 pub fn run() {
     let config = AppConfig::load().unwrap_or_default();
     let http_client = reqwest::Client::new();
+    let agent_http_client = build_agent_http_client()
+        .expect("failed to build redirect-disabled HTTP client for AI agent");
     let agent_store =
         AgentSettingsStore::default_store(config.agent.clone()).map_err(|err| err.to_string());
     let state = AppState {
         config,
         http_client,
+        agent_http_client,
         arp_spoof_state: Arc::new(Mutex::new(ArpSpoofRuntimeState::default())),
         agent_store,
     };

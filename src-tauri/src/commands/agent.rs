@@ -50,7 +50,7 @@ pub async fn ask_ctf_agent(
         .map_err(|err| err.to_string())?;
 
     client::ask_ctf_agent(
-        &state.http_client,
+        &state.agent_http_client,
         &credentials,
         &request,
         state.config.agent.timeout_ms,
