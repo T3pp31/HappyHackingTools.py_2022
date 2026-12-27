@@ -39,4 +39,10 @@ describe("CI workflow consistency", () => {
     assert.match(contributing, /npm run test:consistency/);
     assert.match(contributing, /cargo test --manifest-path src-tauri\/Cargo\.toml/);
   });
+
+  it("Node.js 要件が package.json / CONTRIBUTING / CI と整合していること", () => {
+    const minimumNodeVersion = packageJson.engines.node.match(/\d+\.\d+\.\d+/)[0];
+    assert.match(contributing, new RegExp(`Node\\.js ${minimumNodeVersion.replaceAll(".", "\\.")} 以上`));
+    assert.match(ciWorkflow, /node-version:\s*"lts\/\*"/);
+  });
 });

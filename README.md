@@ -161,6 +161,7 @@ Npcap SDK は以下のいずれかの方法で配置してください。
 | `node --test tests/ciWorkflowConsistency.test.mjs` | CI workflow / Contributor 文書の整合性チェック |
 | `node --test tests/releaseWorkflowConsistency.test.mjs` | Release / Contributor 文書の整合性チェック |
 | `node --test tests/repoCleanupConsistency.test.mjs` | 不要生成物・旧資産の再混入防止チェック |
+| `node --test tests/tauriVersionConsistency.test.mjs` | Tauri npm/Rust 依存バージョン整合チェック |
 | `cargo check --manifest-path src-tauri/Cargo.toml` | Rust/Tauri バックエンドの型・依存関係チェック |
 | `cargo test --manifest-path src-tauri/Cargo.toml` | Rust/Tauri バックエンドの単体テスト |
 | `cargo test --manifest-path tools/windows-bootstrapper/Cargo.toml` | Windows bootstrapper の単体テスト |

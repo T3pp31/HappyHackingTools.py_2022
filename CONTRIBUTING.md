@@ -51,6 +51,10 @@ npm ci
 npx tauri dev
 ```
 
+## 依存関係の更新
+
+Tauri の npm package は `~` で固定し、`src-tauri/Cargo.lock` の対応する crate と major/minor を揃えてください。npm package と Rust crate を更新する場合は両者を同時に更新し、`npm run test:consistency` でバージョン整合を確認してください。
+
 ## テスト
 
 PR / `main` push では `.github/workflows/ci.yml` が軽量 CI として動作し、リリース成果物を作る `.github/workflows/build-release.yml` とは分離しています。
