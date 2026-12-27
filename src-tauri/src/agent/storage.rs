@@ -255,12 +255,6 @@ impl AgentSettingsStore {
             guard.session_api_key = None;
             guard.session_base_url = None;
             (StoredKeyBackend::None, None)
-        } else if previous_settings.api_key_backend == StoredKeyBackend::SessionMemory
-            && previous_settings.session_id.as_deref() != Some(self.instance_id.as_str())
-        {
-            guard.session_api_key = None;
-            guard.session_base_url = None;
-            (StoredKeyBackend::None, None)
         } else {
             (
                 previous_settings.api_key_backend,
@@ -1067,6 +1061,44 @@ mod tests {
             kr_state.lock().unwrap().secret.as_deref(),
             Some("sk-must-not-vanish-1234")
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn updating_model_in_second_instance_preserves_first_instance_session_memory_key() {
+        let dir = create_temp_dir("multi-instance-model-update");
+        let store_a = AgentSettingsStore::with_backend(
+            dir.clone(),
+            AgentConfig::default(),
+            Box::new(MockKeyring::unavailable()),
+        );
+        let store_b = AgentSettingsStore::with_backend(
+            dir.clone(),
+            AgentConfig::default(),
+            Box::new(MockKeyring::unavailable()),
+        );
+
+        store_a
+            .save_settings(
+                "https://provider-a.example/v1",
+                "model-1",
+                Some("sk-instance-a-key-1234"),
+            )
+            .unwrap();
+
+        // Instance B updates only model on the same endpoint without supplying a key
+        let status_b = store_b
+            .save_settings("https://provider-a.example/v1", "model-2", None)
+            .unwrap();
+        assert_eq!(status_b.model, "model-2");
+        assert!(!status_b.has_api_key);
+        assert_eq!(store_b.load_runtime_credentials().unwrap().api_key, None);
+
+        // Instance A still retains its valid session-memory key and sees the updated model
+        let creds_a = store_a.load_runtime_credentials().unwrap();
+        assert_eq!(creds_a.model, "model-2");
+        assert_eq!(creds_a.api_key.as_deref(), Some("sk-instance-a-key-1234"));
 
         let _ = fs::remove_dir_all(&dir);
     }
