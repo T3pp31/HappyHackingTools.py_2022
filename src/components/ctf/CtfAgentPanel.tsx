@@ -5,6 +5,7 @@ import {
   AGENT_QUICK_PROMPTS,
   buildCtfAgentContext,
   findMatchingTransformId,
+  formatAgentResponseForConversationHistory,
   formatAgentResponseForHistory,
   formatStorageBackendLabel,
 } from "../../features/ctf/agent";
@@ -119,11 +120,20 @@ export const CtfAgentPanel: React.FC<CtfAgentPanelProps> = ({
         model: modelInput,
         apiKey: trimmedKey.length > 0 ? trimmedKey : null,
       });
+      const endpointChanged = updated.base_url !== settings.base_url;
       setSettings(updated);
       setBaseUrlInput(updated.base_url);
       setModelInput(updated.model);
       setApiKeyInput("");
-      setSettingsMessage("AI設定を保存しました。");
+      if (endpointChanged) {
+        setExchanges([]);
+        setAppliedTransformNotice(null);
+      }
+      setSettingsMessage(
+        endpointChanged
+          ? "AI設定を保存しました（接続先変更のため会話履歴をクリアしました）。"
+          : "AI設定を保存しました。",
+      );
     } catch (error) {
       setSettingsError(getErrorMessage(error, "AI設定の保存に失敗しました。"));
     } finally {
@@ -155,10 +165,15 @@ export const CtfAgentPanel: React.FC<CtfAgentPanelProps> = ({
 
     try {
       const updated = await invoke<AgentSettingsStatus>("reset_agent_settings");
+      const endpointChanged = updated.base_url !== settings.base_url;
       setSettings(updated);
       setBaseUrlInput(updated.base_url);
       setModelInput(updated.model);
       setApiKeyInput("");
+      if (endpointChanged) {
+        setExchanges([]);
+        setAppliedTransformNotice(null);
+      }
       setSettingsMessage("AI設定を初期値に戻しました。");
     } catch (error) {
       setSettingsError(getErrorMessage(error, "AI設定の初期化に失敗しました。"));
@@ -167,7 +182,7 @@ export const CtfAgentPanel: React.FC<CtfAgentPanelProps> = ({
     }
   };
 
-  const submitPrompt = async (promptText: string) => {
+  const submitPrompt = async (promptText: string, clearDraft: boolean) => {
     const trimmedPrompt = promptText.trim();
     if (!trimmedPrompt) {
       setAskError("AIへの質問を入力してください。");
@@ -178,10 +193,15 @@ export const CtfAgentPanel: React.FC<CtfAgentPanelProps> = ({
     setAskError(null);
     setAppliedTransformNotice(null);
 
-    const history: CtfAgentMessage[] = exchanges.flatMap((exchange) => [
-      { role: "user" as const, content: exchange.prompt },
-      { role: "assistant" as const, content: exchange.response.summary },
-    ]);
+    const history: CtfAgentMessage[] = [...exchanges]
+      .reverse()
+      .flatMap((exchange) => [
+        { role: "user" as const, content: exchange.prompt },
+        {
+          role: "assistant" as const,
+          content: formatAgentResponseForConversationHistory(exchange.response),
+        },
+      ]);
 
     const context = buildCtfAgentContext({
       workspace,
@@ -209,7 +229,9 @@ export const CtfAgentPanel: React.FC<CtfAgentPanelProps> = ({
         },
         ...current,
       ]);
-      setPrompt("");
+      if (clearDraft) {
+        setPrompt("");
+      }
     } catch (error) {
       setAskError(getErrorMessage(error, "AIへの相談に失敗しました。"));
     } finally {
@@ -219,7 +241,7 @@ export const CtfAgentPanel: React.FC<CtfAgentPanelProps> = ({
 
   const handleAskSubmit = async (event: React.FormEvent) => {
     event.preventDefault();
-    await submitPrompt(prompt);
+    await submitPrompt(prompt, true);
   };
 
   const handleRecordExchange = (exchange: AgentExchange) => {
@@ -357,7 +379,7 @@ export const CtfAgentPanel: React.FC<CtfAgentPanelProps> = ({
             key={item.id}
             type="button"
             disabled={asking}
-            onClick={() => submitPrompt(item.prompt)}
+            onClick={() => submitPrompt(item.prompt, false)}
             style={chipButtonStyle}
           >
             {item.label}

@@ -145,14 +145,19 @@ export const CtfPage: React.FC = () => {
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const analysis = useMemo(() => analyzeCtfInput(input), [input]);
-  const agentCandidateGroups = useMemo(
-    () =>
-      candidateGroups.map((group) => ({
-        kind: group.title,
-        values: analysis[group.kind].map((candidate) => candidate.value),
-      })),
-    [analysis],
-  );
+  const agentCandidateGroups = useMemo(() => {
+    const groups = candidateGroups.map((group) => ({
+      kind: group.title,
+      values: analysis[group.kind].map((candidate) => candidate.value),
+    }));
+    if (result && result.flagCandidates.length > 0) {
+      groups.unshift({
+        kind: "変換結果のflag候補",
+        values: result.flagCandidates.map((candidate) => candidate.value),
+      });
+    }
+    return groups;
+  }, [analysis, result]);
   const markdownPreview = useMemo(
     () => generateCtfWriteupMarkdown(workspace),
     [workspace],

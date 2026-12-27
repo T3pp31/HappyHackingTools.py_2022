@@ -188,4 +188,102 @@ describe("CtfAgentPanel", () => {
     );
     expect(screen.getByRole("button", { name: "操作履歴に記録済み" })).toBeTruthy();
   });
+
+  it("クイック相談は下書きを消さず、追質問の会話履歴を時系列かつ構造情報付きで送り、接続先変更時に履歴をクリアすること", async () => {
+    mockInvoke
+      .mockResolvedValueOnce({
+        base_url: "http://localhost:11434/v1",
+        model: "llama3.1",
+        has_api_key: false,
+        api_key_hint: null,
+        storage_backend: "none",
+      })
+      .mockResolvedValueOnce({
+        model: "llama3.1",
+        summary: "初回要約",
+        suggested_transforms: [],
+        next_steps: ["手順A", "手順B"],
+        flag_interpretations: [],
+        notes_for_writeup: "",
+        raw_reply: "{}",
+      })
+      .mockResolvedValueOnce({
+        model: "llama3.1",
+        summary: "2回目要約",
+        suggested_transforms: [],
+        next_steps: [],
+        flag_interpretations: [],
+        notes_for_writeup: "",
+        raw_reply: "{}",
+      })
+      .mockResolvedValueOnce({
+        base_url: "https://api.openai.com/v1",
+        model: "gpt-4o-mini",
+        has_api_key: true,
+        api_key_hint: "sk-...1234",
+        storage_backend: "os-keyring",
+      });
+
+    render(
+      <CtfAgentPanel
+        workspace={createCtfWorkspace("Followup CTF")}
+        inputText="test"
+        detectedCandidates={[]}
+        latestTransformName={null}
+        latestTransformOutput={null}
+        onSelectTransform={vi.fn()}
+        onRecordAdvice={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("get_agent_settings");
+    });
+
+    // Write a draft and click quick prompt -> draft must remain
+    const promptBox = screen.getByLabelText("AIへの相談内容") as HTMLTextAreaElement;
+    fireEvent.change(promptBox, { target: { value: "未送信の下書き" } });
+    fireEvent.click(screen.getByRole("button", { name: "変換候補を提案" }));
+
+    expect(await screen.findByText("初回要約")).toBeTruthy();
+    expect(promptBox.value).toBe("未送信の下書き");
+
+    // Submit follow-up -> history must include step list in chronological order
+    fireEvent.change(promptBox, { target: { value: "手順2を詳しく" } });
+    fireEvent.click(screen.getByRole("button", { name: "AIに相談" }));
+
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenLastCalledWith(
+        "ask_ctf_agent",
+        expect.objectContaining({
+          request: expect.objectContaining({
+            prompt: "手順2を詳しく",
+            history: [
+              expect.objectContaining({ role: "user" }),
+              expect.objectContaining({
+                role: "assistant",
+                content: expect.stringContaining("2. 手順B"),
+              }),
+            ],
+          }),
+        }),
+      );
+    });
+
+    // Switching endpoint clears previous conversation history
+    fireEvent.change(screen.getByLabelText("Provider Endpoint (Base URL)"), {
+      target: { value: "https://api.openai.com/v1" },
+    });
+    fireEvent.change(screen.getByLabelText("Model"), {
+      target: { value: "gpt-4o-mini" },
+    });
+    fireEvent.change(screen.getByLabelText("API Key"), {
+      target: { value: "sk-new-key-1234" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "設定を保存" }));
+
+    await waitFor(() => {
+      expect(screen.queryByText("初回要約")).toBeNull();
+    });
+  });
 });

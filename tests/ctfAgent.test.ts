@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   buildCtfAgentContext,
   findMatchingTransformId,
+  formatAgentResponseForConversationHistory,
   formatAgentResponseForHistory,
   formatStorageBackendLabel,
 } from "../src/features/ctf/agent";
@@ -91,7 +92,9 @@ describe("CTF Agent helpers", () => {
         { transform_id: "base64-decode", label: "Base64 Decode", reason: "パディング一致" },
       ],
       next_steps: ["デコード後にflag形式を確認"],
-      flag_interpretations: [],
+      flag_interpretations: [
+        { candidate: "flag{demo}", assessment: "標準的なflag形式に一致" },
+      ],
       notes_for_writeup: "Base64で解決",
       raw_reply: "{}",
     };
@@ -102,6 +105,12 @@ describe("CTF Agent helpers", () => {
     expect(entry.outputSummary).toBe("Base64デコードが有効です。");
     expect(entry.notes).toContain("変換候補: Base64 Decode");
     expect(entry.notes).toContain("次手順: デコード後にflag形式を確認");
+    expect(entry.notes).toContain("flag候補解釈: flag{demo}: 標準的なflag形式に一致");
     expect(entry.notes).toContain("Base64で解決");
+
+    const historyText = formatAgentResponseForConversationHistory(response);
+    expect(historyText).toContain("Base64デコードが有効です。");
+    expect(historyText).toContain("1. デコード後にflag形式を確認");
+    expect(historyText).toContain("flag{demo}: 標準的なflag形式に一致");
   });
 });

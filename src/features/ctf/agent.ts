@@ -112,6 +112,34 @@ export const formatStorageBackendLabel = (backend: string): string => {
   }
 };
 
+export const formatAgentResponseForConversationHistory = (
+  response: CtfAgentResponse,
+): string => {
+  const parts: string[] = [response.summary];
+  if (response.suggested_transforms.length > 0) {
+    parts.push(
+      `変換候補:\n${response.suggested_transforms
+        .map((item) => `- ${item.label}${item.reason ? `: ${item.reason}` : ""}`)
+        .join("\n")}`,
+    );
+  }
+  if (response.next_steps.length > 0) {
+    parts.push(
+      `次の調査手順:\n${response.next_steps
+        .map((step, index) => `${index + 1}. ${step}`)
+        .join("\n")}`,
+    );
+  }
+  if (response.flag_interpretations.length > 0) {
+    parts.push(
+      `flag候補の解釈:\n${response.flag_interpretations
+        .map((item) => `- ${item.candidate}: ${item.assessment}`)
+        .join("\n")}`,
+    );
+  }
+  return parts.join("\n\n");
+};
+
 export const formatAgentResponseForHistory = (
   prompt: string,
   response: CtfAgentResponse,
@@ -129,6 +157,13 @@ export const formatAgentResponseForHistory = (
   }
   if (response.next_steps.length > 0) {
     noteParts.push(`次手順: ${response.next_steps.join(" / ")}`);
+  }
+  if (response.flag_interpretations.length > 0) {
+    noteParts.push(
+      `flag候補解釈: ${response.flag_interpretations
+        .map((item) => `${item.candidate}: ${item.assessment}`)
+        .join(" / ")}`,
+    );
   }
   if (response.notes_for_writeup) {
     noteParts.push(response.notes_for_writeup);
