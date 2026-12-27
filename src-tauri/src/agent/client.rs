@@ -323,7 +323,7 @@ pub fn build_context_message(context: &CtfAgentContext, max_chars: usize) -> Str
 }
 
 pub fn parse_agent_reply(model: String, raw_reply: String) -> CtfAgentResponse {
-    let trimmed = raw_reply.trim();
+    let trimmed = raw_reply.trim_start_matches('\u{feff}').trim();
     let candidate_json = extract_json_object(trimmed);
 
     if let Some(json_str) = candidate_json {
@@ -427,9 +427,10 @@ async fn read_response_body_limited(
         bytes.extend_from_slice(&chunk);
     }
 
-    String::from_utf8(bytes).map_err(|_| {
+    let text = String::from_utf8(bytes).map_err(|_| {
         AppError::Agent("LLM API レスポンスが有効な UTF-8 テキストではありません。".to_string())
-    })
+    })?;
+    Ok(text.strip_prefix('\u{feff}').unwrap_or(&text).to_string())
 }
 
 pub async fn ask_ctf_agent(
@@ -1061,5 +1062,64 @@ mod tests {
 
         assert!(err.contains("リダイレクト"));
         assert!(!target_hit.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn ask_ctf_agent_parses_utf8_bom_prefixed_json_response_and_reply() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buffer = vec![0u8; 8192];
+            let _ = socket.read(&mut buffer).await.unwrap();
+
+            let inner_reply = format!(
+                "\u{feff}{}",
+                serde_json::json!({
+                    "summary": "BOM付き応答の解析に成功",
+                    "next_steps": ["手順1"]
+                })
+            );
+            let response_json = format!(
+                "\u{feff}{}",
+                serde_json::json!({
+                    "model": "bom-model",
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": inner_reply
+                        }
+                    }]
+                })
+            );
+            let http_response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                response_json.len(),
+                response_json
+            );
+            socket.write_all(http_response.as_bytes()).await.unwrap();
+        });
+
+        let client = build_agent_http_client().unwrap();
+        let creds = RuntimeAgentCredentials {
+            base_url: format!("http://{}/v1", addr),
+            model: "bom-model".to_string(),
+            api_key: None,
+        };
+        let request = CtfAgentRequest {
+            prompt: "BOMテスト".to_string(),
+            context: CtfAgentContext::default(),
+            history: vec![],
+        };
+
+        let result = ask_ctf_agent(&client, &creds, &request, 5_000, 8_000)
+            .await
+            .unwrap();
+        server.await.unwrap();
+
+        assert_eq!(result.model, "bom-model");
+        assert_eq!(result.summary, "BOM付き応答の解析に成功");
+        assert_eq!(result.next_steps, vec!["手順1"]);
     }
 }
