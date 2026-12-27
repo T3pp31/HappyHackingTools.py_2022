@@ -441,4 +441,61 @@ describe("CtfAgentPanel", () => {
     expect(screen.queryByText("ローカルでの初回回答")).toBeNull();
     expect(screen.getByText(/ENDPOINT_MISMATCH/)).toBeTruthy();
   });
+
+  it("送信後にtextareaへ追記した下書きが応答完了時に消えないこと", async () => {
+    let resolvePendingAsk!: (value: unknown) => void;
+    const pendingAsk = new Promise((resolve) => {
+      resolvePendingAsk = resolve;
+    });
+
+    mockInvoke
+      .mockResolvedValueOnce({
+        base_url: "http://localhost:11434/v1",
+        model: "llama3.1",
+        has_api_key: false,
+        api_key_hint: null,
+        storage_backend: "none",
+      })
+      .mockImplementationOnce(() => pendingAsk);
+
+    render(
+      <CtfAgentPanel
+        workspace={createCtfWorkspace("Draft Preservation CTF")}
+        inputText="sample"
+        detectedCandidates={[]}
+        latestTransformName={null}
+        latestTransformOutput={null}
+        onSelectTransform={vi.fn()}
+        onRecordAdvice={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("get_agent_settings");
+    });
+
+    const promptBox = screen.getByLabelText("AIへの相談内容") as HTMLTextAreaElement;
+    fireEvent.change(promptBox, { target: { value: "最初の質問" } });
+    fireEvent.click(screen.getByRole("button", { name: "AIに相談" }));
+
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("ask_ctf_agent", expect.anything());
+    });
+
+    // User edits/appends to the textarea while the request is in-flight
+    fireEvent.change(promptBox, { target: { value: "最初の質問 + 追記中の次の質問" } });
+
+    resolvePendingAsk({
+      model: "llama3.1",
+      summary: "応答完了",
+      suggested_transforms: [],
+      next_steps: [],
+      flag_interpretations: [],
+      notes_for_writeup: "",
+      raw_reply: "{}",
+    });
+
+    expect(await screen.findByText("応答完了")).toBeTruthy();
+    expect(promptBox.value).toBe("最初の質問 + 追記中の次の質問");
+  });
 });

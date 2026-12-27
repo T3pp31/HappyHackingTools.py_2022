@@ -343,7 +343,7 @@ export const CtfAgentPanel: React.FC<CtfAgentPanelProps> = ({
         ].slice(0, MAX_DISPLAYED_AGENT_EXCHANGES),
       );
       if (clearDraft) {
-        setPrompt("");
+        setPrompt((current) => (current === promptText ? "" : current));
       }
     } catch (error) {
       if (conversationGenerationRef.current !== requestGeneration) {
