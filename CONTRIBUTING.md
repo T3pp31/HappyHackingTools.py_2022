@@ -5,7 +5,7 @@ HappyHackingTools の開発者向けセットアップ手順です。
 
 ## 前提
 
-- Node.js 22.12.0 以上
+- Node.js 22.13.0 以上
 - Rust 1.77.2 以上
 - Windows で Tauri をビルドする場合は Npcap SDK
 - Linux / macOS では `libpcap`
