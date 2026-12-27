@@ -356,7 +356,11 @@ pub fn validate_base_url(input: &str) -> Result<String, AppError> {
         }
     }
 
-    Ok(trimmed.trim_end_matches('/').to_string())
+    if parsed.query().is_none() && parsed.fragment().is_none() {
+        Ok(trimmed.trim_end_matches('/').to_string())
+    } else {
+        Ok(trimmed.to_string())
+    }
 }
 
 pub fn is_loopback_host(host: &str) -> bool {
@@ -503,6 +507,11 @@ mod tests {
         assert_eq!(
             validate_base_url("https://api.openai.com/v1/").unwrap(),
             "https://api.openai.com/v1"
+        );
+        assert_eq!(
+            validate_base_url("https://example.openai.azure.com/openai/deployments/gpt4?prefix=/foo/")
+                .unwrap(),
+            "https://example.openai.azure.com/openai/deployments/gpt4?prefix=/foo/"
         );
         assert_eq!(
             validate_base_url("http://localhost:11434/v1").unwrap(),
