@@ -34,7 +34,9 @@ describe("README consistency", () => {
   it("AI Assistant の設定と安全制約が README に記載されていること", () => {
     assert.match(readme, /AI Assistant \(CTF Agent\)/);
     assert.match(readme, /OpenAI 互換/);
-    assert.match(readme, /AES-256-GCM/);
+    assert.match(readme, /OS Keyring/);
+    assert.match(readme, /再起動後/);
+    assert.match(readme, /外部プロバイダー/);
     assert.match(readme, /自動実行/);
   });
 

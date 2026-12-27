@@ -1,20 +1,21 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { AGENT_DEFAULTS } from "../../config/defaults";
 import {
   AGENT_QUICK_PROMPTS,
+  buildAgentConversationHistory,
   buildCtfAgentContext,
   findMatchingTransformId,
-  formatAgentResponseForConversationHistory,
   formatAgentResponseForHistory,
   formatStorageBackendLabel,
+  isLocalAgentEndpoint,
+  MAX_DISPLAYED_AGENT_EXCHANGES,
 } from "../../features/ctf/agent";
 import { CTF_TRANSFORMS } from "../../features/ctf/transforms";
 import type { CtfWorkspace } from "../../features/ctf/types";
 import type {
   AgentSettingsStatus,
   CtfAgentCandidateGroup,
-  CtfAgentMessage,
   CtfAgentResponse,
 } from "../../types";
 
@@ -54,6 +55,105 @@ const getErrorMessage = (error: unknown, fallback: string): string => {
   return fallback;
 };
 
+interface AgentExchangeCardProps {
+  exchange: AgentExchange;
+  onApplyTransform: (transformId: string, label: string) => void;
+  onRecordExchange: (exchange: AgentExchange) => void;
+}
+
+const AgentExchangeCard = React.memo<AgentExchangeCardProps>(
+  ({ exchange, onApplyTransform, onRecordExchange }) => (
+    <article style={responseCardStyle}>
+      <div style={exchangeHeaderStyle}>
+        <strong style={{ fontSize: "13px" }}>Q: {exchange.prompt}</strong>
+        <span style={mutedStyle}>Model: {exchange.response.model}</span>
+      </div>
+
+      <div style={responseSectionStyle}>
+        <div style={responseLabelStyle}>要約</div>
+        <p style={responseBodyStyle}>{exchange.response.summary}</p>
+      </div>
+
+      {exchange.response.suggested_transforms.length > 0 && (
+        <div style={responseSectionStyle}>
+          <div style={responseLabelStyle}>変換候補</div>
+          <ul style={structuredListStyle}>
+            {exchange.response.suggested_transforms.map((suggestion, index) => {
+              const matchedId = findMatchingTransformId(suggestion, CTF_TRANSFORMS);
+              return (
+                <li key={`${suggestion.label}-${index}`} style={structuredItemStyle}>
+                  <div style={transformRowStyle}>
+                    <div>
+                      <strong>{suggestion.label}</strong>
+                      {suggestion.reason && (
+                        <p style={itemDetailStyle}>{suggestion.reason}</p>
+                      )}
+                    </div>
+                    {matchedId && (
+                      <button
+                        type="button"
+                        onClick={() => onApplyTransform(matchedId, suggestion.label)}
+                        style={smallActionButtonStyle}
+                      >
+                        この変換を選択
+                      </button>
+                    )}
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+        </div>
+      )}
+
+      {exchange.response.next_steps.length > 0 && (
+        <div style={responseSectionStyle}>
+          <div style={responseLabelStyle}>次の調査手順</div>
+          <ol style={orderedListStyle}>
+            {exchange.response.next_steps.map((step, index) => (
+              <li key={`${step}-${index}`} style={{ marginBottom: "4px" }}>
+                {step}
+              </li>
+            ))}
+          </ol>
+        </div>
+      )}
+
+      {exchange.response.flag_interpretations.length > 0 && (
+        <div style={responseSectionStyle}>
+          <div style={responseLabelStyle}>flag候補の解釈</div>
+          <ul style={structuredListStyle}>
+            {exchange.response.flag_interpretations.map((item, index) => (
+              <li key={`${item.candidate}-${index}`} style={structuredItemStyle}>
+                <code style={codeInlineStyle}>{item.candidate}</code>
+                <p style={itemDetailStyle}>{item.assessment}</p>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      {exchange.response.notes_for_writeup && (
+        <div style={responseSectionStyle}>
+          <div style={responseLabelStyle}>Writeup メモ候補</div>
+          <p style={responseBodyStyle}>{exchange.response.notes_for_writeup}</p>
+        </div>
+      )}
+
+      <div style={buttonRowStyle}>
+        <button
+          type="button"
+          disabled={exchange.recorded}
+          onClick={() => onRecordExchange(exchange)}
+          style={secondaryButtonStyle}
+        >
+          {exchange.recorded ? "操作履歴に記録済み" : "操作履歴に記録"}
+        </button>
+      </div>
+    </article>
+  ),
+);
+
 export const CtfAgentPanel: React.FC<CtfAgentPanelProps> = ({
   workspace,
   inputText,
@@ -77,11 +177,24 @@ export const CtfAgentPanel: React.FC<CtfAgentPanelProps> = ({
   const [askError, setAskError] = useState<string | null>(null);
   const [exchanges, setExchanges] = useState<AgentExchange[]>([]);
   const [appliedTransformNotice, setAppliedTransformNotice] = useState<string | null>(null);
+  const conversationGenerationRef = useRef<number>(0);
 
   const candidateCount = useMemo(
     () => detectedCandidates.reduce((total, group) => total + group.values.length, 0),
     [detectedCandidates],
   );
+  const isLocalEndpoint = useMemo(
+    () => isLocalAgentEndpoint(settings.base_url),
+    [settings.base_url],
+  );
+
+  const invalidateConversation = useCallback(() => {
+    conversationGenerationRef.current += 1;
+    setExchanges([]);
+    setAsking(false);
+    setAskError(null);
+    setAppliedTransformNotice(null);
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -104,6 +217,7 @@ export const CtfAgentPanel: React.FC<CtfAgentPanelProps> = ({
 
     return () => {
       active = false;
+      conversationGenerationRef.current += 1;
     };
   }, []);
 
@@ -126,8 +240,7 @@ export const CtfAgentPanel: React.FC<CtfAgentPanelProps> = ({
       setModelInput(updated.model);
       setApiKeyInput("");
       if (endpointChanged) {
-        setExchanges([]);
-        setAppliedTransformNotice(null);
+        invalidateConversation();
       }
       setSettingsMessage(
         endpointChanged
@@ -171,8 +284,7 @@ export const CtfAgentPanel: React.FC<CtfAgentPanelProps> = ({
       setModelInput(updated.model);
       setApiKeyInput("");
       if (endpointChanged) {
-        setExchanges([]);
-        setAppliedTransformNotice(null);
+        invalidateConversation();
       }
       setSettingsMessage("AI設定を初期値に戻しました。");
     } catch (error) {
@@ -193,15 +305,8 @@ export const CtfAgentPanel: React.FC<CtfAgentPanelProps> = ({
     setAskError(null);
     setAppliedTransformNotice(null);
 
-    const history: CtfAgentMessage[] = [...exchanges]
-      .reverse()
-      .flatMap((exchange) => [
-        { role: "user" as const, content: exchange.prompt },
-        {
-          role: "assistant" as const,
-          content: formatAgentResponseForConversationHistory(exchange.response),
-        },
-      ]);
+    const requestGeneration = conversationGenerationRef.current;
+    const history = buildAgentConversationHistory(exchanges);
 
     const context = buildCtfAgentContext({
       workspace,
@@ -220,22 +325,32 @@ export const CtfAgentPanel: React.FC<CtfAgentPanelProps> = ({
           history,
         },
       });
-      setExchanges((current) => [
-        {
-          id: `agent-${Date.now().toString(36)}-${current.length}`,
-          prompt: trimmedPrompt,
-          response,
-          recorded: false,
-        },
-        ...current,
-      ]);
+      if (conversationGenerationRef.current !== requestGeneration) {
+        return;
+      }
+      setExchanges((current) =>
+        [
+          {
+            id: `agent-${Date.now().toString(36)}-${current.length}`,
+            prompt: trimmedPrompt,
+            response,
+            recorded: false,
+          },
+          ...current,
+        ].slice(0, MAX_DISPLAYED_AGENT_EXCHANGES),
+      );
       if (clearDraft) {
         setPrompt("");
       }
     } catch (error) {
+      if (conversationGenerationRef.current !== requestGeneration) {
+        return;
+      }
       setAskError(getErrorMessage(error, "AIへの相談に失敗しました。"));
     } finally {
-      setAsking(false);
+      if (conversationGenerationRef.current === requestGeneration) {
+        setAsking(false);
+      }
     }
   };
 
@@ -244,19 +359,25 @@ export const CtfAgentPanel: React.FC<CtfAgentPanelProps> = ({
     await submitPrompt(prompt, true);
   };
 
-  const handleRecordExchange = (exchange: AgentExchange) => {
-    onRecordAdvice(formatAgentResponseForHistory(exchange.prompt, exchange.response));
-    setExchanges((current) =>
-      current.map((item) =>
-        item.id === exchange.id ? { ...item, recorded: true } : item,
-      ),
-    );
-  };
+  const handleRecordExchange = useCallback(
+    (exchange: AgentExchange) => {
+      onRecordAdvice(formatAgentResponseForHistory(exchange.prompt, exchange.response));
+      setExchanges((current) =>
+        current.map((item) =>
+          item.id === exchange.id ? { ...item, recorded: true } : item,
+        ),
+      );
+    },
+    [onRecordAdvice],
+  );
 
-  const handleApplyTransform = (transformId: string, label: string) => {
-    onSelectTransform(transformId);
-    setAppliedTransformNotice(`変換パネルで「${label}」を選択しました。`);
-  };
+  const handleApplyTransform = useCallback(
+    (transformId: string, label: string) => {
+      onSelectTransform(transformId);
+      setAppliedTransformNotice(`変換パネルで「${label}」を選択しました。`);
+    },
+    [onSelectTransform],
+  );
 
   return (
     <section style={cardStyle} aria-labelledby="ctf-agent-heading">
@@ -338,7 +459,7 @@ export const CtfAgentPanel: React.FC<CtfAgentPanelProps> = ({
             style={inputStyle}
           />
           <p style={helperTextStyle}>
-            APIキーは OS Keyring（利用不可時は AES-256-GCM 暗号化ファイル）にローカル保存され、画面やログへ生値は出力しません。
+            APIキーは OS Keyring への保存を優先します。OS Keyring が利用できない環境ではディスクへ書き出さず起動中のメモリ上のみに一時保持するため、再起動後に再入力が必要です。生値は画面やログへ出力しません。
           </p>
 
           <div style={buttonRowStyle}>
@@ -371,6 +492,14 @@ export const CtfAgentPanel: React.FC<CtfAgentPanelProps> = ({
         送信コンテキスト: Challenge「{workspace.challengeName || "Untitled Challenge"}」 / 入力{" "}
         {inputText.length} 文字 / 検出候補 {candidateCount} 件 / 操作履歴{" "}
         {workspace.operations.length} 件
+      </div>
+      <div
+        style={isLocalEndpoint ? localNoticeStyle : remoteWarningStyle}
+        role="note"
+      >
+        {isLocalEndpoint
+          ? `ローカルエンドポイント (${settings.base_url}) へ送信します。`
+          : `外部プロバイダー (${settings.base_url}) へ送信します: 「AIに相談」を実行すると、Workspaceメモ・入力テキスト・変換結果・検出候補・操作履歴が外部サーバーへ送信されます。機密情報を含めないようご注意ください。`}
       </div>
 
       <div style={quickPromptRowStyle}>
@@ -407,11 +536,7 @@ export const CtfAgentPanel: React.FC<CtfAgentPanelProps> = ({
             <button
               type="button"
               disabled={asking}
-              onClick={() => {
-                setExchanges([]);
-                setAskError(null);
-                setAppliedTransformNotice(null);
-              }}
+              onClick={invalidateConversation}
               style={secondaryButtonStyle}
             >
               会話をクリア
@@ -430,96 +555,12 @@ export const CtfAgentPanel: React.FC<CtfAgentPanelProps> = ({
       {exchanges.length > 0 && (
         <div style={{ display: "grid", gap: "12px", marginTop: "14px" }}>
           {exchanges.map((exchange) => (
-            <article key={exchange.id} style={responseCardStyle}>
-              <div style={exchangeHeaderStyle}>
-                <strong style={{ fontSize: "13px" }}>Q: {exchange.prompt}</strong>
-                <span style={mutedStyle}>Model: {exchange.response.model}</span>
-              </div>
-
-              <div style={responseSectionStyle}>
-                <div style={responseLabelStyle}>要約</div>
-                <p style={responseBodyStyle}>{exchange.response.summary}</p>
-              </div>
-
-              {exchange.response.suggested_transforms.length > 0 && (
-                <div style={responseSectionStyle}>
-                  <div style={responseLabelStyle}>変換候補</div>
-                  <ul style={structuredListStyle}>
-                    {exchange.response.suggested_transforms.map((suggestion, index) => {
-                      const matchedId = findMatchingTransformId(suggestion, CTF_TRANSFORMS);
-                      return (
-                        <li key={`${suggestion.label}-${index}`} style={structuredItemStyle}>
-                          <div style={transformRowStyle}>
-                            <div>
-                              <strong>{suggestion.label}</strong>
-                              {suggestion.reason && (
-                                <p style={itemDetailStyle}>{suggestion.reason}</p>
-                              )}
-                            </div>
-                            {matchedId && (
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  handleApplyTransform(matchedId, suggestion.label)
-                                }
-                                style={smallActionButtonStyle}
-                              >
-                                この変換を選択
-                              </button>
-                            )}
-                          </div>
-                        </li>
-                      );
-                    })}
-                  </ul>
-                </div>
-              )}
-
-              {exchange.response.next_steps.length > 0 && (
-                <div style={responseSectionStyle}>
-                  <div style={responseLabelStyle}>次の調査手順</div>
-                  <ol style={orderedListStyle}>
-                    {exchange.response.next_steps.map((step, index) => (
-                      <li key={`${step}-${index}`} style={{ marginBottom: "4px" }}>
-                        {step}
-                      </li>
-                    ))}
-                  </ol>
-                </div>
-              )}
-
-              {exchange.response.flag_interpretations.length > 0 && (
-                <div style={responseSectionStyle}>
-                  <div style={responseLabelStyle}>flag候補の解釈</div>
-                  <ul style={structuredListStyle}>
-                    {exchange.response.flag_interpretations.map((item, index) => (
-                      <li key={`${item.candidate}-${index}`} style={structuredItemStyle}>
-                        <code style={codeInlineStyle}>{item.candidate}</code>
-                        <p style={itemDetailStyle}>{item.assessment}</p>
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-              )}
-
-              {exchange.response.notes_for_writeup && (
-                <div style={responseSectionStyle}>
-                  <div style={responseLabelStyle}>Writeup メモ候補</div>
-                  <p style={responseBodyStyle}>{exchange.response.notes_for_writeup}</p>
-                </div>
-              )}
-
-              <div style={buttonRowStyle}>
-                <button
-                  type="button"
-                  disabled={exchange.recorded}
-                  onClick={() => handleRecordExchange(exchange)}
-                  style={secondaryButtonStyle}
-                >
-                  {exchange.recorded ? "操作履歴に記録済み" : "操作履歴に記録"}
-                </button>
-              </div>
-            </article>
+            <AgentExchangeCard
+              key={exchange.id}
+              exchange={exchange}
+              onApplyTransform={handleApplyTransform}
+              onRecordExchange={handleRecordExchange}
+            />
           ))}
         </div>
       )}
@@ -583,6 +624,23 @@ const settingsBoxStyle: React.CSSProperties = {
 
 const contextSummaryStyle: React.CSSProperties = {
   fontSize: "12px",
+  color: "var(--text-secondary)",
+  marginBottom: "8px",
+};
+
+const remoteWarningStyle: React.CSSProperties = {
+  fontSize: "11px",
+  color: "var(--warning)",
+  backgroundColor: "var(--bg-primary)",
+  border: "1px solid var(--border)",
+  borderRadius: "var(--radius)",
+  padding: "8px 10px",
+  marginBottom: "10px",
+  lineHeight: 1.45,
+};
+
+const localNoticeStyle: React.CSSProperties = {
+  fontSize: "11px",
   color: "var(--text-secondary)",
   marginBottom: "10px",
 };

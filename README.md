@@ -211,15 +211,16 @@ Npcap SDK は以下のいずれかの方法で配置してください。
 CTF Workspace (`/ctf`) 内の **AI Assistant (CTF Agent)** パネルから、OpenAI 互換の Chat Completions API を利用できます。
 
 1. **設定の登録・更新・削除**
-   - `Provider Endpoint (Base URL)`: 既定は `https://api.openai.com/v1`。Base URL を変更することで OpenAI 互換プロバイダーやローカル LLM（例: Ollama `http://localhost:11434/v1`）も利用できます。
+   - `Provider Endpoint (Base URL)`: 既定は `https://api.openai.com/v1`。Base URL を変更することで OpenAI 互換プロバイダーやローカル LLM（例: Ollama `http://localhost:11434/v1`）も利用できます。リモート接続先は `https://` のみ許可し、`http://` はループバック (`localhost` / `127.0.0.1` / `::1`) に限定されます。
    - `Model`: 利用するモデル名（例: `gpt-4o-mini`、`llama3.1` など）。
-   - `API Key`: パネルから登録・更新・削除できます（`localhost` / `127.0.0.1` のローカル LLM の場合は空欄でも利用可能です）。
+   - `API Key`: パネルから登録・更新・削除できます（`localhost` / `127.0.0.1` のローカル LLM の場合は空欄でも利用可能です）。接続先オリジンを変更して新しい API キーを入力せずに保存した場合は、別プロバイダーへの誤送信を防ぐため既存の API キーを自動削除します。
 2. **API キーの安全な保存**
    - API キーは OS の資格情報ストア（macOS Keychain / Windows Credential Manager / Linux Secret Service）への保存を優先します。
-   - OS Keyring が利用できない環境では、ユーザー設定ディレクトリ配下に `openssl` を用いた AES-256-GCM 暗号化ファイル（Unix 環境では `0600` 権限）として保存し、平文では保存しません。
+   - OS Keyring が利用できない環境では、API キーをディスクへ書き出さず**アプリ起動中のメモリ上のみに一時保持**します（この環境ではアプリ再起動後に API キーの再入力が必要です）。
    - API キーの生値は画面・ログ・リポジトリ・PR へ出力しません（画面上はマスク済みヒントのみ表示）。
-3. **利用範囲と安全制約**
+3. **利用範囲と外部送信に関する注意**
    - AI Assistant は Workspace メモ・解析対象テキスト・自動検出候補・操作履歴をもとにした**分析・変換候補の提案・次の調査手順・flag 候補の解釈・writeup 記録支援**のみを行います。
+   - **リモート LLM 利用時の注意**: 外部プロバイダーを設定して「AIに相談」を実行すると、Challenge 名・Workspace メモ・入力テキスト・直近の変換結果・検出候補・操作履歴・直近の会話履歴が外部プロバイダーへ送信されます。秘密鍵や個人情報などの機密データを含めないようにしてください（完全ローカルで完結させたい場合はローカル LLM を利用してください）。
    - ネットワーク攻撃や ARP Spoof 等の攻撃処理を AI が自動実行する機能は含まれません。
 
 ## セキュリティ設定変更後の確認手順

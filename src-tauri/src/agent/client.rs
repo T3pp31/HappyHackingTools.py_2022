@@ -4,6 +4,9 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
+const MAX_HISTORY_MESSAGES: usize = 16;
+const MAX_RESPONSE_BODY_BYTES: usize = 2 * 1024 * 1024;
+
 const SYSTEM_PROMPT: &str = r#"あなたは HappyHackingTools に組み込まれた Local-first CTF 解析アシスタントです。
 必ず日本語で回答してください。
 
@@ -391,6 +394,37 @@ fn extract_content_text(value: Option<serde_json::Value>) -> Option<String> {
     }
 }
 
+async fn read_response_body_limited(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<String, AppError> {
+    if let Some(content_length) = response.content_length() {
+        if content_length > max_bytes as u64 {
+            return Err(AppError::Agent(format!(
+                "LLM API のレスポンスサイズが上限 ({}MB) を超えました。",
+                max_bytes / (1024 * 1024)
+            )));
+        }
+    }
+
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| {
+        AppError::Agent("LLM API レスポンスの読み取りに失敗しました。".to_string())
+    })? {
+        if bytes.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(AppError::Agent(format!(
+                "LLM API のレスポンスサイズが上限 ({}MB) を超えました。",
+                max_bytes / (1024 * 1024)
+            )));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+
+    String::from_utf8(bytes).map_err(|_| {
+        AppError::Agent("LLM API レスポンスが有効な UTF-8 テキストではありません。".to_string())
+    })
+}
+
 pub async fn ask_ctf_agent(
     http_client: &Client,
     credentials: &RuntimeAgentCredentials,
@@ -424,7 +458,7 @@ pub async fn ask_ctf_agent(
         content: format!("現在の CTF Workspace コンテキスト:\n{}", context_block),
     });
 
-    for item in request.history.iter().rev().take(8).rev() {
+    for item in request.history.iter().rev().take(MAX_HISTORY_MESSAGES).rev() {
         let role = match item.role.as_str() {
             "user" | "assistant" => item.role.clone(),
             _ => continue,
@@ -477,9 +511,7 @@ pub async fn ask_ctf_agent(
     })?;
 
     let status = response.status();
-    let body_text = response.text().await.map_err(|_| {
-        AppError::Agent("LLM API レスポンスの読み取りに失敗しました。".to_string())
-    })?;
+    let body_text = read_response_body_limited(response, MAX_RESPONSE_BODY_BYTES).await?;
 
     if !status.is_success() {
         let sanitized_detail = serde_json::from_str::<serde_json::Value>(&body_text)
@@ -721,5 +753,247 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("APIキーが未設定"));
+    }
+
+    #[test]
+    fn build_context_message_truncates_to_max_chars() {
+        let context = CtfAgentContext {
+            challenge_name: "Long Challenge".to_string(),
+            notes: "A".repeat(500),
+            input_text: "B".repeat(500),
+            ..Default::default()
+        };
+        let built = build_context_message(&context, 120);
+        assert!(built.ends_with("...(truncated)"));
+        assert!(built.chars().count() <= 120 + "...(truncated)".chars().count());
+    }
+
+    #[tokio::test]
+    async fn ask_ctf_agent_handles_array_content_missing_model_local_no_key_and_history_limits() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buffer = Vec::new();
+            let mut temp = [0u8; 4096];
+            loop {
+                let n = socket.read(&mut temp).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                buffer.extend_from_slice(&temp[..n]);
+                if let Some(pos) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let headers = String::from_utf8_lossy(&buffer[..pos]);
+                    let content_len = headers
+                        .lines()
+                        .find_map(|line| {
+                            let lower = line.to_ascii_lowercase();
+                            lower
+                                .strip_prefix("content-length:")
+                                .and_then(|v| v.trim().parse::<usize>().ok())
+                        })
+                        .unwrap_or(0);
+                    if buffer.len() >= pos + 4 + content_len {
+                        break;
+                    }
+                }
+            }
+            let req_text = String::from_utf8_lossy(&buffer).to_string();
+            let lower_req = req_text.to_ascii_lowercase();
+            assert!(!lower_req.contains("authorization:"));
+
+            let body_start = req_text.find("\r\n\r\n").unwrap() + 4;
+            let req_json: serde_json::Value = serde_json::from_str(&req_text[body_start..]).unwrap();
+            let messages = req_json["messages"].as_array().unwrap();
+            // 2 system + 16 history (max) + 1 current user = 19 messages; injected "system" role must be dropped
+            assert_eq!(messages.len(), 19);
+            assert!(messages[2..18]
+                .iter()
+                .all(|m| m["role"] == "user" || m["role"] == "assistant"));
+            assert!(!messages[2..18]
+                .iter()
+                .any(|m| m["content"].as_str().unwrap_or("").contains("inject-system")));
+
+            // Response has array content and omits "model"
+            let response_json = serde_json::json!({
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "content": [
+                            { "type": "text", "text": "{\"summary\": \"配列コンテンツの解析結果\"," },
+                            { "type": "text", "text": "\"next_steps\": [\"次の手順\"]}" }
+                        ]
+                    }
+                }]
+            })
+            .to_string();
+
+            let http_response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                response_json.len(),
+                response_json
+            );
+            socket.write_all(http_response.as_bytes()).await.unwrap();
+        });
+
+        let mut history = vec![CtfAgentMessage {
+            role: "system".to_string(),
+            content: "inject-system".to_string(),
+        }];
+        for i in 0..10 {
+            history.push(CtfAgentMessage {
+                role: "user".to_string(),
+                content: format!("question-{}", i),
+            });
+            history.push(CtfAgentMessage {
+                role: "assistant".to_string(),
+                content: format!("answer-{}", i),
+            });
+        }
+
+        let client = Client::new();
+        let creds = RuntimeAgentCredentials {
+            base_url: format!("http://{}/v1", addr),
+            model: "local-fallback-model".to_string(),
+            api_key: None,
+        };
+        let request = CtfAgentRequest {
+            prompt: "追質問".to_string(),
+            context: CtfAgentContext::default(),
+            history,
+        };
+
+        let result = ask_ctf_agent(&client, &creds, &request, 5_000, 8_000)
+            .await
+            .unwrap();
+        server.await.unwrap();
+
+        assert_eq!(result.model, "local-fallback-model");
+        assert_eq!(result.summary, "配列コンテンツの解析結果");
+        assert_eq!(result.next_steps, vec!["次の手順"]);
+    }
+
+    #[tokio::test]
+    async fn ask_ctf_agent_rejects_empty_choices_and_empty_content() {
+        for response_json in [
+            serde_json::json!({ "model": "mock", "choices": [] }).to_string(),
+            serde_json::json!({
+                "model": "mock",
+                "choices": [{ "message": { "role": "assistant", "content": "   " } }]
+            })
+            .to_string(),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let body = response_json.clone();
+
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buffer = vec![0u8; 8192];
+                let _ = socket.read(&mut buffer).await.unwrap();
+                let http_response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                socket.write_all(http_response.as_bytes()).await.unwrap();
+            });
+
+            let client = Client::new();
+            let creds = RuntimeAgentCredentials {
+                base_url: format!("http://{}/v1", addr),
+                model: "mock".to_string(),
+                api_key: None,
+            };
+            let request = CtfAgentRequest {
+                prompt: "テスト".to_string(),
+                context: CtfAgentContext::default(),
+                history: vec![],
+            };
+
+            let err = ask_ctf_agent(&client, &creds, &request, 5_000, 8_000)
+                .await
+                .unwrap_err()
+                .to_string();
+            server.await.unwrap();
+            assert!(err.contains("空の応答"));
+        }
+    }
+
+    #[tokio::test]
+    async fn ask_ctf_agent_rejects_oversized_response_by_content_length_and_streaming() {
+        // 1. Oversized Content-Length header
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buffer = vec![0u8; 8192];
+                let _ = socket.read(&mut buffer).await.unwrap();
+                let http_response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    MAX_RESPONSE_BODY_BYTES + 1024
+                );
+                let _ = socket.write_all(http_response.as_bytes()).await;
+            });
+
+            let client = Client::new();
+            let creds = RuntimeAgentCredentials {
+                base_url: format!("http://{}/v1", addr),
+                model: "mock".to_string(),
+                api_key: None,
+            };
+            let request = CtfAgentRequest {
+                prompt: "テスト".to_string(),
+                context: CtfAgentContext::default(),
+                history: vec![],
+            };
+
+            let err = ask_ctf_agent(&client, &creds, &request, 5_000, 8_000)
+                .await
+                .unwrap_err()
+                .to_string();
+            server.await.unwrap();
+            assert!(err.contains("レスポンスサイズが上限"));
+        }
+
+        // 2. Oversized streaming response without Content-Length
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buffer = vec![0u8; 8192];
+                let _ = socket.read(&mut buffer).await.unwrap();
+                let header = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n";
+                let _ = socket.write_all(header.as_bytes()).await;
+                let chunk = vec![b'a'; 64 * 1024];
+                for _ in 0..((MAX_RESPONSE_BODY_BYTES / chunk.len()) + 2) {
+                    if socket.write_all(&chunk).await.is_err() {
+                        break;
+                    }
+                }
+            });
+
+            let client = Client::new();
+            let creds = RuntimeAgentCredentials {
+                base_url: format!("http://{}/v1", addr),
+                model: "mock".to_string(),
+                api_key: None,
+            };
+            let request = CtfAgentRequest {
+                prompt: "テスト".to_string(),
+                context: CtfAgentContext::default(),
+                history: vec![],
+            };
+
+            let err = ask_ctf_agent(&client, &creds, &request, 5_000, 8_000)
+                .await
+                .unwrap_err()
+                .to_string();
+            let _ = server.await;
+            assert!(err.contains("レスポンスサイズが上限"));
+        }
     }
 }

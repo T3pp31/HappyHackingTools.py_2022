@@ -1,10 +1,13 @@
 import { describe, expect, it } from "vitest";
 import {
+  buildAgentConversationHistory,
   buildCtfAgentContext,
   findMatchingTransformId,
   formatAgentResponseForConversationHistory,
   formatAgentResponseForHistory,
   formatStorageBackendLabel,
+  isLocalAgentEndpoint,
+  MAX_AGENT_HISTORY_EXCHANGES,
 } from "../src/features/ctf/agent";
 import {
   appendCtfOperation,
@@ -78,10 +81,42 @@ describe("CTF Agent helpers", () => {
 
   it("formatStorageBackendLabel は保存バックエンド名を日本語ラベルへ変換する", () => {
     expect(formatStorageBackendLabel("os-keyring")).toBe("OS Keyring");
-    expect(formatStorageBackendLabel("encrypted-file")).toBe(
-      "暗号化ローカルファイル (AES-256-GCM)",
+    expect(formatStorageBackendLabel("session-memory")).toBe(
+      "メモリ一時保持（再起動後に再入力が必要）",
     );
     expect(formatStorageBackendLabel("none")).toBe("未保存");
+  });
+
+  it("isLocalAgentEndpoint はループバックとリモートURLを正しく判定する", () => {
+    expect(isLocalAgentEndpoint("http://localhost:11434/v1")).toBe(true);
+    expect(isLocalAgentEndpoint("http://127.0.0.1:8000/v1")).toBe(true);
+    expect(isLocalAgentEndpoint("http://[::1]:11434/v1")).toBe(true);
+    expect(isLocalAgentEndpoint("https://api.openai.com/v1")).toBe(false);
+    expect(isLocalAgentEndpoint("not-a-url")).toBe(false);
+  });
+
+  it("buildAgentConversationHistory は直近8往復分を時系列順で返す", () => {
+    const baseResponse: CtfAgentResponse = {
+      model: "gpt-4o-mini",
+      summary: "summary",
+      suggested_transforms: [],
+      next_steps: [],
+      flag_interpretations: [],
+      notes_for_writeup: "",
+      raw_reply: "{}",
+    };
+    // newest-first: q10, q9, ..., q1
+    const exchanges = Array.from({ length: 10 }, (_, idx) => ({
+      prompt: `q${10 - idx}`,
+      response: { ...baseResponse, summary: `a${10 - idx}` },
+    }));
+
+    const history = buildAgentConversationHistory(exchanges);
+    expect(history).toHaveLength(MAX_AGENT_HISTORY_EXCHANGES * 2);
+    expect(history[0]).toEqual({ role: "user", content: "q3" });
+    expect(history[1]).toEqual({ role: "assistant", content: "a3" });
+    expect(history[history.length - 2]).toEqual({ role: "user", content: "q10" });
+    expect(history[history.length - 1]).toEqual({ role: "assistant", content: "a10" });
   });
 
   it("formatAgentResponseForHistory はAI回答を操作履歴用エントリに整形する", () => {

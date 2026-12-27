@@ -1,22 +1,21 @@
 use crate::config::AgentConfig;
 use crate::error::AppError;
 use directories::ProjectDirs;
-use openssl::base64::{decode_block, encode_block};
-use openssl::rand::rand_bytes;
-use openssl::symm::{decrypt_aead, encrypt_aead, Cipher};
 use serde::{Deserialize, Serialize};
 use std::fmt;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 const KEYRING_SERVICE: &str = "com.happyhackingtools.app";
 const KEYRING_ACCOUNT: &str = "llm_api_key";
 const SETTINGS_FILENAME: &str = "agent-settings.json";
-const ENCRYPTED_SECRET_FILENAME: &str = "agent-secret.enc";
-const ENCRYPTION_KEY_FILENAME: &str = "agent-secret.key";
-const SECRET_KEY_LEN: usize = 32;
-const NONCE_LEN: usize = 12;
-const TAG_LEN: usize = 16;
+const LEGACY_ENCRYPTED_SECRET_FILENAME: &str = "agent-secret.enc";
+const LEGACY_ENCRYPTION_KEY_FILENAME: &str = "agent-secret.key";
+
+static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AgentSettingsStatus {
@@ -39,32 +38,102 @@ impl fmt::Debug for RuntimeAgentCredentials {
         f.debug_struct("RuntimeAgentCredentials")
             .field("base_url", &self.base_url)
             .field("model", &self.model)
-            .field(
-                "api_key",
-                &self.api_key.as_ref().map(|_| "[REDACTED]"),
-            )
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
             .finish()
     }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum StoredKeyBackend {
+    #[default]
+    None,
+    OsKeyring,
+    SessionMemory,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PersistedSettings {
     base_url: String,
     model: String,
+    #[serde(default)]
+    api_key_backend: StoredKeyBackend,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct EncryptedSecretPayload {
-    version: u8,
-    nonce_b64: String,
-    tag_b64: String,
-    ciphertext_b64: String,
+#[derive(Debug, Default)]
+struct SessionSecretState {
+    session_api_key: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub enum KeyringOpError {
+    Unavailable(String),
+    Failure(String),
+}
+
+impl fmt::Display for KeyringOpError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            KeyringOpError::Unavailable(msg) | KeyringOpError::Failure(msg) => {
+                write!(f, "{}", msg)
+            }
+        }
+    }
+}
+
+pub trait KeyringBackend: Send + Sync {
+    fn get_secret(&self) -> Result<Option<String>, KeyringOpError>;
+    fn set_secret(&self, secret: &str) -> Result<(), KeyringOpError>;
+    fn delete_secret(&self) -> Result<(), KeyringOpError>;
+}
+
+struct OsKeyringBackend;
+
+impl OsKeyringBackend {
+    fn entry() -> Result<keyring::Entry, KeyringOpError> {
+        keyring::Entry::new(KEYRING_SERVICE, KEYRING_ACCOUNT)
+            .map_err(|err| KeyringOpError::Unavailable(err.to_string()))
+    }
+
+    fn map_err(err: keyring::Error) -> KeyringOpError {
+        match err {
+            keyring::Error::NoStorageAccess(inner) | keyring::Error::PlatformFailure(inner) => {
+                KeyringOpError::Unavailable(inner.to_string())
+            }
+            other => KeyringOpError::Failure(other.to_string()),
+        }
+    }
+}
+
+impl KeyringBackend for OsKeyringBackend {
+    fn get_secret(&self) -> Result<Option<String>, KeyringOpError> {
+        let entry = Self::entry()?;
+        match entry.get_password() {
+            Ok(secret) if !secret.trim().is_empty() => Ok(Some(secret)),
+            Ok(_) | Err(keyring::Error::NoEntry) => Ok(None),
+            Err(err) => Err(Self::map_err(err)),
+        }
+    }
+
+    fn set_secret(&self, secret: &str) -> Result<(), KeyringOpError> {
+        let entry = Self::entry()?;
+        entry.set_password(secret).map_err(Self::map_err)
+    }
+
+    fn delete_secret(&self) -> Result<(), KeyringOpError> {
+        let entry = Self::entry()?;
+        match entry.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(err) => Err(Self::map_err(err)),
+        }
+    }
 }
 
 pub struct AgentSettingsStore {
     config_dir: PathBuf,
     defaults: AgentConfig,
-    use_os_keyring: bool,
+    keyring: Box<dyn KeyringBackend>,
+    state: Mutex<SessionSecretState>,
 }
 
 impl AgentSettingsStore {
@@ -77,34 +146,35 @@ impl AgentSettingsStore {
         Ok(Self {
             config_dir: project_dirs.config_dir().to_path_buf(),
             defaults,
-            use_os_keyring: true,
+            keyring: Box::new(OsKeyringBackend),
+            state: Mutex::new(SessionSecretState::default()),
         })
     }
 
     #[cfg(test)]
-    pub fn with_config_dir(
+    pub fn with_backend(
         config_dir: PathBuf,
         defaults: AgentConfig,
-        use_os_keyring: bool,
+        keyring: Box<dyn KeyringBackend>,
     ) -> Self {
         Self {
             config_dir,
             defaults,
-            use_os_keyring,
+            keyring,
+            state: Mutex::new(SessionSecretState::default()),
         }
     }
 
-    pub fn get_status(&self) -> Result<AgentSettingsStatus, AppError> {
-        let persisted = self.load_persisted_settings()?;
-        let (api_key, backend) = self.load_api_key_with_backend()?;
+    fn lock_state(&self) -> Result<std::sync::MutexGuard<'_, SessionSecretState>, AppError> {
+        self.state
+            .lock()
+            .map_err(|_| AppError::Config("AI設定状態のロック取得に失敗しました。".to_string()))
+    }
 
-        Ok(AgentSettingsStatus {
-            base_url: persisted.base_url,
-            model: persisted.model,
-            has_api_key: api_key.is_some(),
-            api_key_hint: api_key.as_deref().map(mask_api_key),
-            storage_backend: backend,
-        })
+    pub fn get_status(&self) -> Result<AgentSettingsStatus, AppError> {
+        let guard = self.lock_state()?;
+        let persisted = self.load_persisted_settings()?;
+        self.build_status_locked(&persisted, &guard)
     }
 
     pub fn save_settings(
@@ -115,49 +185,142 @@ impl AgentSettingsStore {
     ) -> Result<AgentSettingsStatus, AppError> {
         let validated_url = validate_base_url(base_url)?;
         let validated_model = validate_model(model)?;
+        let trimmed_key = api_key.map(str::trim).filter(|key| !key.is_empty());
+
+        let mut guard = self.lock_state()?;
         let previous_settings = self.load_persisted_settings()?;
         let origin_changed = !same_endpoint_origin(&previous_settings.base_url, &validated_url);
 
         self.ensure_config_dir()?;
+
+        let previous_session_key = guard.session_api_key.clone();
+        let previous_keyring_key =
+            if previous_settings.api_key_backend == StoredKeyBackend::OsKeyring {
+                self.keyring.get_secret().ok().flatten()
+            } else {
+                None
+            };
+
+        let next_backend = if let Some(new_key) = trimmed_key {
+            match self.keyring.set_secret(new_key) {
+                Ok(()) => {
+                    guard.session_api_key = None;
+                    StoredKeyBackend::OsKeyring
+                }
+                Err(_) => {
+                    if previous_settings.api_key_backend == StoredKeyBackend::OsKeyring {
+                        self.keyring.delete_secret().map_err(|err| {
+                            AppError::Config(format!(
+                                "OS Keyring の既存APIキーを削除できなかったため設定変更を中止しました: {}",
+                                err
+                            ))
+                        })?;
+                    }
+                    guard.session_api_key = Some(new_key.to_string());
+                    StoredKeyBackend::SessionMemory
+                }
+            }
+        } else if origin_changed {
+            if previous_settings.api_key_backend == StoredKeyBackend::OsKeyring {
+                self.keyring.delete_secret().map_err(|err| {
+                    AppError::Config(format!(
+                        "接続先変更に伴う既存APIキーの削除に失敗したため設定変更を中止しました: {}",
+                        err
+                    ))
+                })?;
+            }
+            guard.session_api_key = None;
+            StoredKeyBackend::None
+        } else {
+            previous_settings.api_key_backend
+        };
+
         let persisted = PersistedSettings {
             base_url: validated_url,
             model: validated_model,
+            api_key_backend: next_backend,
         };
-        let serialized = serde_json::to_string_pretty(&persisted)
-            .map_err(|err| AppError::Config(format!("設定のシリアライズに失敗しました: {}", err)))?;
-        fs::write(self.settings_path(), serialized)?;
+        let serialized = serde_json::to_string_pretty(&persisted).map_err(|err| {
+            AppError::Config(format!("設定のシリアライズに失敗しました: {}", err))
+        })?;
 
-        let trimmed_key = api_key.map(str::trim).filter(|key| !key.is_empty());
-        if let Some(new_key) = trimmed_key {
-            self.store_api_key(new_key)?;
-        } else if origin_changed {
-            self.remove_api_key_from_all_backends()?;
+        if let Err(write_err) =
+            write_file_atomic_restrictive(&self.settings_path(), serialized.as_bytes())
+        {
+            // Roll back secret state to avoid partial persistence
+            guard.session_api_key = previous_session_key;
+            if next_backend == StoredKeyBackend::OsKeyring
+                || previous_settings.api_key_backend == StoredKeyBackend::OsKeyring
+            {
+                if let Some(old_kr) = previous_keyring_key {
+                    let _ = self.keyring.set_secret(&old_kr);
+                } else {
+                    let _ = self.keyring.delete_secret();
+                }
+            }
+            return Err(write_err);
         }
 
-        self.get_status()
+        let _ = self.remove_legacy_secret_files();
+        self.build_status_locked(&persisted, &guard)
     }
 
     pub fn delete_api_key(&self) -> Result<AgentSettingsStatus, AppError> {
-        self.remove_api_key_from_all_backends()?;
-        self.get_status()
+        let mut guard = self.lock_state()?;
+        let mut persisted = self.load_persisted_settings()?;
+
+        if persisted.api_key_backend == StoredKeyBackend::OsKeyring {
+            self.keyring.delete_secret().map_err(|err| {
+                AppError::Config(format!(
+                    "OS Keyring からのAPIキー削除に失敗しました: {}",
+                    err
+                ))
+            })?;
+        }
+        guard.session_api_key = None;
+        self.remove_legacy_secret_files()?;
+
+        if self.settings_path().exists() && persisted.api_key_backend != StoredKeyBackend::None {
+            persisted.api_key_backend = StoredKeyBackend::None;
+            let serialized = serde_json::to_string_pretty(&persisted).map_err(|err| {
+                AppError::Config(format!("設定のシリアライズに失敗しました: {}", err))
+            })?;
+            write_file_atomic_restrictive(&self.settings_path(), serialized.as_bytes())?;
+        } else {
+            persisted.api_key_backend = StoredKeyBackend::None;
+        }
+
+        self.build_status_locked(&persisted, &guard)
     }
 
     pub fn reset_settings(&self) -> Result<AgentSettingsStatus, AppError> {
-        self.remove_api_key_from_all_backends()?;
-        let key_path = self.encryption_key_path();
-        if key_path.exists() {
-            fs::remove_file(key_path)?;
+        let mut guard = self.lock_state()?;
+        let previous = self.load_persisted_settings()?;
+
+        if previous.api_key_backend == StoredKeyBackend::OsKeyring {
+            self.keyring.delete_secret().map_err(|err| {
+                AppError::Config(format!(
+                    "OS Keyring からのAPIキー削除に失敗したため初期化を中止しました: {}",
+                    err
+                ))
+            })?;
         }
+        guard.session_api_key = None;
+        self.remove_legacy_secret_files()?;
+
         let path = self.settings_path();
         if path.exists() {
             fs::remove_file(path)?;
         }
-        self.get_status()
+
+        let defaults = self.default_persisted_settings();
+        self.build_status_locked(&defaults, &guard)
     }
 
     pub fn load_runtime_credentials(&self) -> Result<RuntimeAgentCredentials, AppError> {
+        let guard = self.lock_state()?;
         let persisted = self.load_persisted_settings()?;
-        let (api_key, _) = self.load_api_key_with_backend()?;
+        let (api_key, _) = self.load_api_key_with_backend_locked(&persisted, &guard)?;
         Ok(RuntimeAgentCredentials {
             base_url: persisted.base_url,
             model: persisted.model,
@@ -165,33 +328,39 @@ impl AgentSettingsStore {
         })
     }
 
+    fn default_persisted_settings(&self) -> PersistedSettings {
+        PersistedSettings {
+            base_url: self.defaults.default_base_url.clone(),
+            model: self.defaults.default_model.clone(),
+            api_key_backend: StoredKeyBackend::None,
+        }
+    }
+
     fn settings_path(&self) -> PathBuf {
         self.config_dir.join(SETTINGS_FILENAME)
     }
 
-    fn encrypted_secret_path(&self) -> PathBuf {
-        self.config_dir.join(ENCRYPTED_SECRET_FILENAME)
-    }
-
-    fn encryption_key_path(&self) -> PathBuf {
-        self.config_dir.join(ENCRYPTION_KEY_FILENAME)
+    fn remove_legacy_secret_files(&self) -> Result<(), AppError> {
+        for filename in [
+            LEGACY_ENCRYPTED_SECRET_FILENAME,
+            LEGACY_ENCRYPTION_KEY_FILENAME,
+        ] {
+            let path = self.config_dir.join(filename);
+            if path.exists() {
+                fs::remove_file(path)?;
+            }
+        }
+        Ok(())
     }
 
     fn ensure_config_dir(&self) -> Result<(), AppError> {
-        if !self.config_dir.exists() {
-            fs::create_dir_all(&self.config_dir)?;
-            set_restrictive_dir_permissions(&self.config_dir)?;
-        }
-        Ok(())
+        create_or_tighten_dir(&self.config_dir)
     }
 
     fn load_persisted_settings(&self) -> Result<PersistedSettings, AppError> {
         let path = self.settings_path();
         if !path.exists() {
-            return Ok(PersistedSettings {
-                base_url: self.defaults.default_base_url.clone(),
-                model: self.defaults.default_model.clone(),
-            });
+            return Ok(self.default_persisted_settings());
         }
 
         let content = fs::read_to_string(&path)?;
@@ -210,114 +379,51 @@ impl AgentSettingsStore {
             } else {
                 parsed.model
             },
+            api_key_backend: parsed.api_key_backend,
         })
     }
 
-    fn store_api_key(&self, api_key: &str) -> Result<String, AppError> {
-        if self.use_os_keyring {
-            if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, KEYRING_ACCOUNT) {
-                if entry.set_password(api_key).is_ok() {
-                    let _ = self.remove_encrypted_fallback_file();
-                    return Ok("os-keyring".to_string());
+    fn load_api_key_with_backend_locked(
+        &self,
+        persisted: &PersistedSettings,
+        guard: &SessionSecretState,
+    ) -> Result<(Option<String>, String), AppError> {
+        match persisted.api_key_backend {
+            StoredKeyBackend::OsKeyring => match self.keyring.get_secret() {
+                Ok(Some(secret)) => Ok((Some(secret), "os-keyring".to_string())),
+                Ok(None) => Ok((None, "none".to_string())),
+                Err(err) => Err(AppError::Config(format!(
+                    "OS Keyring からのAPIキー読み込みに失敗しました: {}",
+                    err
+                ))),
+            },
+            StoredKeyBackend::SessionMemory => {
+                match guard
+                    .session_api_key
+                    .as_deref()
+                    .filter(|key| !key.trim().is_empty())
+                {
+                    Some(secret) => Ok((Some(secret.to_string()), "session-memory".to_string())),
+                    None => Ok((None, "none".to_string())),
                 }
             }
+            StoredKeyBackend::None => Ok((None, "none".to_string())),
         }
-
-        self.store_api_key_encrypted_file(api_key)?;
-        Ok("encrypted-file".to_string())
     }
 
-    fn load_api_key_with_backend(&self) -> Result<(Option<String>, String), AppError> {
-        if self.use_os_keyring {
-            if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, KEYRING_ACCOUNT) {
-                match entry.get_password() {
-                    Ok(secret) if !secret.trim().is_empty() => {
-                        return Ok((Some(secret), "os-keyring".to_string()));
-                    }
-                    Ok(_) | Err(keyring::Error::NoEntry) => {}
-                    Err(_) => {}
-                }
-            }
-        }
-
-        if let Some(secret) = self.load_api_key_encrypted_file()? {
-            return Ok((Some(secret), "encrypted-file".to_string()));
-        }
-
-        Ok((None, "none".to_string()))
-    }
-
-    fn remove_api_key_from_all_backends(&self) -> Result<(), AppError> {
-        if self.use_os_keyring {
-            if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, KEYRING_ACCOUNT) {
-                let _ = entry.delete_credential();
-            }
-        }
-        self.remove_encrypted_fallback_file()?;
-        Ok(())
-    }
-
-    fn remove_encrypted_fallback_file(&self) -> Result<(), AppError> {
-        let secret_path = self.encrypted_secret_path();
-        if secret_path.exists() {
-            fs::remove_file(secret_path)?;
-        }
-        Ok(())
-    }
-
-    fn load_or_create_encryption_key(&self) -> Result<[u8; SECRET_KEY_LEN], AppError> {
-        self.ensure_config_dir()?;
-        let key_path = self.encryption_key_path();
-        if key_path.exists() {
-            let encoded = fs::read_to_string(&key_path)?;
-            let decoded = decode_block(encoded.trim()).map_err(|_| {
-                AppError::Config("ローカル暗号鍵の復号に失敗しました。".to_string())
-            })?;
-            if decoded.len() == SECRET_KEY_LEN {
-                let mut key = [0u8; SECRET_KEY_LEN];
-                key.copy_from_slice(&decoded);
-                return Ok(key);
-            }
-        }
-
-        let mut key = [0u8; SECRET_KEY_LEN];
-        rand_bytes(&mut key)
-            .map_err(|_| AppError::Config("暗号鍵の生成に失敗しました。".to_string()))?;
-        let encoded = encode_block(&key);
-        fs::write(&key_path, encoded)?;
-        set_restrictive_file_permissions(&key_path)?;
-        Ok(key)
-    }
-
-    fn store_api_key_encrypted_file(&self, api_key: &str) -> Result<(), AppError> {
-        let key = self.load_or_create_encryption_key()?;
-        let payload = encrypt_secret(api_key, &key)?;
-        let serialized = serde_json::to_string_pretty(&payload).map_err(|_| {
-            AppError::Config("暗号化データの保存形式変換に失敗しました。".to_string())
-        })?;
-        let secret_path = self.encrypted_secret_path();
-        fs::write(&secret_path, serialized)?;
-        set_restrictive_file_permissions(&secret_path)?;
-        Ok(())
-    }
-
-    fn load_api_key_encrypted_file(&self) -> Result<Option<String>, AppError> {
-        let secret_path = self.encrypted_secret_path();
-        if !secret_path.exists() {
-            return Ok(None);
-        }
-
-        let key = self.load_or_create_encryption_key()?;
-        let content = fs::read_to_string(&secret_path)?;
-        let payload: EncryptedSecretPayload = serde_json::from_str(&content).map_err(|_| {
-            AppError::Config("暗号化済みAPIキーの読み込みに失敗しました。".to_string())
-        })?;
-        let decrypted = decrypt_secret(&payload, &key)?;
-        if decrypted.trim().is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(decrypted))
-        }
+    fn build_status_locked(
+        &self,
+        persisted: &PersistedSettings,
+        guard: &SessionSecretState,
+    ) -> Result<AgentSettingsStatus, AppError> {
+        let (api_key, backend) = self.load_api_key_with_backend_locked(persisted, guard)?;
+        Ok(AgentSettingsStatus {
+            base_url: persisted.base_url.clone(),
+            model: persisted.model.clone(),
+            has_api_key: api_key.is_some(),
+            api_key_hint: api_key.as_deref().map(mask_api_key),
+            storage_backend: backend,
+        })
     }
 }
 
@@ -375,8 +481,7 @@ fn same_endpoint_origin(left: &str, right: &str) -> bool {
         return false;
     };
     l.scheme() == r.scheme()
-        && l.host_str()
-            .map(|h| h.to_ascii_lowercase())
+        && l.host_str().map(|h| h.to_ascii_lowercase())
             == r.host_str().map(|h| h.to_ascii_lowercase())
         && l.port_or_known_default() == r.port_or_known_default()
 }
@@ -400,86 +505,138 @@ pub fn mask_api_key(key: &str) -> String {
     format!("{}...{}", prefix, suffix)
 }
 
-fn encrypt_secret(
-    plaintext: &str,
-    key: &[u8; SECRET_KEY_LEN],
-) -> Result<EncryptedSecretPayload, AppError> {
-    let mut nonce = [0u8; NONCE_LEN];
-    rand_bytes(&mut nonce)
-        .map_err(|_| AppError::Config("暗号化ナンスの生成に失敗しました。".to_string()))?;
-    let mut tag = [0u8; TAG_LEN];
-
-    let ciphertext = encrypt_aead(
-        Cipher::aes_256_gcm(),
-        key,
-        Some(&nonce),
-        b"happyhackingtools-agent-api-key-v1",
-        plaintext.as_bytes(),
-        &mut tag,
-    )
-    .map_err(|_| AppError::Config("APIキーの暗号化に失敗しました。".to_string()))?;
-
-    Ok(EncryptedSecretPayload {
-        version: 1,
-        nonce_b64: encode_block(&nonce),
-        tag_b64: encode_block(&tag),
-        ciphertext_b64: encode_block(&ciphertext),
-    })
-}
-
-fn decrypt_secret(
-    payload: &EncryptedSecretPayload,
-    key: &[u8; SECRET_KEY_LEN],
-) -> Result<String, AppError> {
-    let nonce = decode_block(&payload.nonce_b64)
-        .map_err(|_| AppError::Config("暗号化ナンスの復号に失敗しました。".to_string()))?;
-    let tag = decode_block(&payload.tag_b64)
-        .map_err(|_| AppError::Config("認証タグの復号に失敗しました。".to_string()))?;
-    let ciphertext = decode_block(&payload.ciphertext_b64)
-        .map_err(|_| AppError::Config("暗号文の復号に失敗しました。".to_string()))?;
-
-    let plaintext = decrypt_aead(
-        Cipher::aes_256_gcm(),
-        key,
-        Some(&nonce),
-        b"happyhackingtools-agent-api-key-v1",
-        &ciphertext,
-        &tag,
-    )
-    .map_err(|_| AppError::Config("APIキーの復号に失敗しました。".to_string()))?;
-
-    String::from_utf8(plaintext)
-        .map_err(|_| AppError::Config("復号したAPIキーが不正なUTF-8です。".to_string()))
-}
-
-#[cfg(unix)]
-fn set_restrictive_file_permissions(path: &Path) -> Result<(), AppError> {
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+fn create_or_tighten_dir(path: &Path) -> Result<(), AppError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        if !path.exists() {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(path)?;
+        }
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    }
+    #[cfg(not(unix))]
+    {
+        if !path.exists() {
+            fs::create_dir_all(path)?;
+        }
+    }
     Ok(())
 }
 
-#[cfg(not(unix))]
-fn set_restrictive_file_permissions(_path: &Path) -> Result<(), AppError> {
-    Ok(())
-}
+fn write_file_atomic_restrictive(path: &Path, content: &[u8]) -> Result<(), AppError> {
+    let parent = path.parent().ok_or_else(|| {
+        AppError::Config("設定ファイルの親ディレクトリを解決できませんでした。".to_string())
+    })?;
+    let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(
+        ".{}.tmp.{}.{}",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("settings"),
+        std::process::id(),
+        seq
+    );
+    let tmp_path = parent.join(tmp_name);
 
-#[cfg(unix)]
-fn set_restrictive_dir_permissions(path: &Path) -> Result<(), AppError> {
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
-    Ok(())
-}
+    let mut open_options = OpenOptions::new();
+    open_options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_options.mode(0o600);
+    }
 
-#[cfg(not(unix))]
-fn set_restrictive_dir_permissions(_path: &Path) -> Result<(), AppError> {
+    let write_result = (|| -> Result<(), AppError> {
+        let mut file = open_options.open(&tmp_path)?;
+        file.write_all(content)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(AppError::Io(err));
+    }
+
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[derive(Default)]
+    struct MockKeyringState {
+        secret: Option<String>,
+        fail_get: bool,
+        fail_set: bool,
+        fail_delete: bool,
+    }
+
+    struct MockKeyring {
+        inner: Arc<Mutex<MockKeyringState>>,
+    }
+
+    impl MockKeyring {
+        fn unavailable() -> Self {
+            Self {
+                inner: Arc::new(Mutex::new(MockKeyringState {
+                    secret: None,
+                    fail_get: true,
+                    fail_set: true,
+                    fail_delete: true,
+                })),
+            }
+        }
+
+        fn working() -> (Self, Arc<Mutex<MockKeyringState>>) {
+            let state = Arc::new(Mutex::new(MockKeyringState::default()));
+            (
+                Self {
+                    inner: Arc::clone(&state),
+                },
+                state,
+            )
+        }
+    }
+
+    impl KeyringBackend for MockKeyring {
+        fn get_secret(&self) -> Result<Option<String>, KeyringOpError> {
+            let state = self.inner.lock().unwrap();
+            if state.fail_get {
+                return Err(KeyringOpError::Unavailable("mock get failed".to_string()));
+            }
+            Ok(state.secret.clone())
+        }
+
+        fn set_secret(&self, secret: &str) -> Result<(), KeyringOpError> {
+            let mut state = self.inner.lock().unwrap();
+            if state.fail_set {
+                return Err(KeyringOpError::Unavailable("mock set failed".to_string()));
+            }
+            state.secret = Some(secret.to_string());
+            Ok(())
+        }
+
+        fn delete_secret(&self) -> Result<(), KeyringOpError> {
+            let mut state = self.inner.lock().unwrap();
+            if state.fail_delete {
+                return Err(KeyringOpError::Failure("mock delete failed".to_string()));
+            }
+            state.secret = None;
+            Ok(())
+        }
+    }
 
     fn create_temp_dir(label: &str) -> PathBuf {
         let nanos = SystemTime::now()
@@ -509,8 +666,10 @@ mod tests {
             "https://api.openai.com/v1"
         );
         assert_eq!(
-            validate_base_url("https://example.openai.azure.com/openai/deployments/gpt4?prefix=/foo/")
-                .unwrap(),
+            validate_base_url(
+                "https://example.openai.azure.com/openai/deployments/gpt4?prefix=/foo/"
+            )
+            .unwrap(),
             "https://example.openai.azure.com/openai/deployments/gpt4?prefix=/foo/"
         );
         assert_eq!(
@@ -527,35 +686,20 @@ mod tests {
     }
 
     #[test]
-    fn switching_endpoint_origin_without_new_key_clears_previous_api_key() {
-        let dir = create_temp_dir("origin-switch");
-        let store = AgentSettingsStore::with_config_dir(dir.clone(), AgentConfig::default(), false);
-
-        store
-            .save_settings("https://api.openai.com/v1", "gpt-4o-mini", Some("sk-openai-1234567890"))
-            .unwrap();
-        assert!(store.get_status().unwrap().has_api_key);
-
-        // Switching to a different provider origin without supplying a new key clears the old key
-        let switched = store
-            .save_settings("https://other-provider.example/v1", "other-model", None)
-            .unwrap();
-        assert!(!switched.has_api_key);
-        assert_eq!(store.load_runtime_credentials().unwrap().api_key, None);
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn encrypted_file_fallback_never_stores_plaintext_and_supports_crud() {
-        let dir = create_temp_dir("crud");
-        let store = AgentSettingsStore::with_config_dir(dir.clone(), AgentConfig::default(), false);
+    fn session_memory_fallback_never_writes_secret_to_disk_and_supports_crud() {
+        let dir = create_temp_dir("session-crud");
+        let store = AgentSettingsStore::with_backend(
+            dir.clone(),
+            AgentConfig::default(),
+            Box::new(MockKeyring::unavailable()),
+        );
 
         let initial = store.get_status().unwrap();
         assert_eq!(initial.base_url, "https://api.openai.com/v1");
         assert_eq!(initial.model, "gpt-4o-mini");
         assert!(!initial.has_api_key);
         assert_eq!(initial.api_key_hint, None);
+        assert_eq!(initial.storage_backend, "none");
 
         let secret = "sk-live-super-secret-key-9876";
         let saved = store
@@ -565,15 +709,29 @@ mod tests {
         assert_eq!(saved.model, "llama3.1");
         assert!(saved.has_api_key);
         assert_eq!(saved.api_key_hint.as_deref(), Some("sk-...9876"));
-        assert_eq!(saved.storage_backend, "encrypted-file");
+        assert_eq!(saved.storage_backend, "session-memory");
 
-        // Ensure raw API key is never present in any file in config_dir
+        // Ensure raw API key is never written to any file in config_dir
         for entry in fs::read_dir(&dir).unwrap() {
-            let content = fs::read_to_string(entry.unwrap().path()).unwrap();
+            let path = entry.unwrap().path();
+            let content = fs::read_to_string(&path).unwrap();
             assert!(!content.contains(secret));
         }
 
-        // Updating model without re-entering API key preserves existing key
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700);
+            let file_mode = fs::metadata(dir.join(SETTINGS_FILENAME))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(file_mode, 0o600);
+        }
+
+        // Updating model without re-entering API key preserves existing session key
         let updated = store
             .save_settings("http://127.0.0.1:11434/v1", "qwen2.5", None)
             .unwrap();
@@ -593,15 +751,147 @@ mod tests {
         let after_key_delete = store.delete_api_key().unwrap();
         assert!(!after_key_delete.has_api_key);
         assert_eq!(after_key_delete.model, "qwen2.5");
+        assert_eq!(after_key_delete.storage_backend, "none");
 
-        // Resetting restores defaults and cleans up local files
+        // Resetting restores defaults and cleans up settings file
         let after_reset = store.reset_settings().unwrap();
         assert_eq!(after_reset.base_url, "https://api.openai.com/v1");
         assert_eq!(after_reset.model, "gpt-4o-mini");
         assert!(!after_reset.has_api_key);
-        assert!(!dir.join(ENCRYPTION_KEY_FILENAME).exists());
-        assert!(!dir.join(ENCRYPTED_SECRET_FILENAME).exists());
         assert!(!dir.join(SETTINGS_FILENAME).exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn switching_endpoint_origin_without_new_key_clears_previous_api_key() {
+        let dir = create_temp_dir("origin-switch");
+        let (mock_kr, kr_state) = MockKeyring::working();
+        let store =
+            AgentSettingsStore::with_backend(dir.clone(), AgentConfig::default(), Box::new(mock_kr));
+
+        store
+            .save_settings(
+                "https://api.openai.com/v1",
+                "gpt-4o-mini",
+                Some("sk-openai-1234567890"),
+            )
+            .unwrap();
+        assert_eq!(store.get_status().unwrap().storage_backend, "os-keyring");
+
+        let switched = store
+            .save_settings("https://other-provider.example/v1", "other-model", None)
+            .unwrap();
+        assert!(!switched.has_api_key);
+        assert_eq!(switched.storage_backend, "none");
+        assert_eq!(store.load_runtime_credentials().unwrap().api_key, None);
+        assert_eq!(kr_state.lock().unwrap().secret, None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_keyring_entry_never_shadows_session_memory_key() {
+        let dir = create_temp_dir("no-shadow");
+        let (mock_kr, kr_state) = MockKeyring::working();
+        // Simulate a stale entry already sitting in OS Keyring from before
+        kr_state.lock().unwrap().secret = Some("sk-stale-old-provider-0000".to_string());
+        // Keyring set fails so store falls back to session-memory
+        kr_state.lock().unwrap().fail_set = true;
+
+        let store =
+            AgentSettingsStore::with_backend(dir.clone(), AgentConfig::default(), Box::new(mock_kr));
+
+        let saved = store
+            .save_settings(
+                "https://new-provider.example/v1",
+                "new-model",
+                Some("sk-new-session-key-1111"),
+            )
+            .unwrap();
+        assert_eq!(saved.storage_backend, "session-memory");
+        assert_eq!(saved.api_key_hint.as_deref(), Some("sk-...1111"));
+        assert_eq!(
+            store.load_runtime_credentials().unwrap().api_key.as_deref(),
+            Some("sk-new-session-key-1111")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn keyring_delete_failure_is_propagated_and_does_not_partially_persist_new_endpoint() {
+        let dir = create_temp_dir("delete-fail");
+        let (mock_kr, kr_state) = MockKeyring::working();
+        let store =
+            AgentSettingsStore::with_backend(dir.clone(), AgentConfig::default(), Box::new(mock_kr));
+
+        store
+            .save_settings(
+                "https://api.openai.com/v1",
+                "gpt-4o-mini",
+                Some("sk-openai-1234567890"),
+            )
+            .unwrap();
+
+        kr_state.lock().unwrap().fail_delete = true;
+
+        // Switching endpoint without new key must fail and keep previous endpoint
+        let switch_err =
+            store.save_settings("https://other-provider.example/v1", "other-model", None);
+        assert!(switch_err.is_err());
+        let status = store.get_status().unwrap();
+        assert_eq!(status.base_url, "https://api.openai.com/v1");
+        assert!(status.has_api_key);
+
+        // Explicit delete_api_key must also propagate the error
+        assert!(store.delete_api_key().is_err());
+
+        // reset_settings must also propagate the error
+        assert!(store.reset_settings().is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn existing_config_dir_with_loose_permissions_is_tightened_to_0700() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = create_temp_dir("tighten-dir");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let store = AgentSettingsStore::with_backend(
+            dir.clone(),
+            AgentConfig::default(),
+            Box::new(MockKeyring::unavailable()),
+        );
+        store
+            .save_settings("http://localhost:11434/v1", "llama3.1", None)
+            .unwrap();
+
+        let mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_write_failure_rolls_back_keyring_mutation() {
+        let dir = create_temp_dir("rollback");
+        let (mock_kr, kr_state) = MockKeyring::working();
+        // Make settings_path a directory so fs::rename over it fails
+        fs::create_dir_all(dir.join(SETTINGS_FILENAME)).unwrap();
+
+        let store =
+            AgentSettingsStore::with_backend(dir.clone(), AgentConfig::default(), Box::new(mock_kr));
+
+        let err = store.save_settings(
+            "https://api.openai.com/v1",
+            "gpt-4o-mini",
+            Some("sk-should-rollback-1234"),
+        );
+        assert!(err.is_err());
+        assert_eq!(kr_state.lock().unwrap().secret, None);
 
         let _ = fs::remove_dir_all(&dir);
     }

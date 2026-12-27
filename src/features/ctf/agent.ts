@@ -1,10 +1,24 @@
 import type {
   CtfAgentCandidateGroup,
   CtfAgentContext,
+  CtfAgentMessage,
   CtfAgentResponse,
   SuggestedTransform,
 } from "../../types";
 import type { CtfTransform, CtfWorkspace } from "./types";
+
+export const MAX_AGENT_HISTORY_EXCHANGES = 8;
+export const MAX_DISPLAYED_AGENT_EXCHANGES = 20;
+
+export const isLocalAgentEndpoint = (baseUrl: string): boolean => {
+  try {
+    const parsed = new URL(baseUrl.trim());
+    const host = parsed.hostname.toLowerCase();
+    return host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "[::1]";
+  } catch {
+    return false;
+  }
+};
 
 export interface AgentQuickPrompt {
   readonly id: string;
@@ -103,14 +117,27 @@ export const formatStorageBackendLabel = (backend: string): string => {
   switch (backend) {
     case "os-keyring":
       return "OS Keyring";
-    case "encrypted-file":
-      return "暗号化ローカルファイル (AES-256-GCM)";
+    case "session-memory":
+      return "メモリ一時保持（再起動後に再入力が必要）";
     case "none":
       return "未保存";
     default:
       return backend;
   }
 };
+
+export const buildAgentConversationHistory = (
+  exchangesNewestFirst: readonly { prompt: string; response: CtfAgentResponse }[],
+): CtfAgentMessage[] =>
+  [...exchangesNewestFirst.slice(0, MAX_AGENT_HISTORY_EXCHANGES)]
+    .reverse()
+    .flatMap((exchange) => [
+      { role: "user" as const, content: exchange.prompt },
+      {
+        role: "assistant" as const,
+        content: formatAgentResponseForConversationHistory(exchange.response),
+      },
+    ]);
 
 export const formatAgentResponseForConversationHistory = (
   response: CtfAgentResponse,

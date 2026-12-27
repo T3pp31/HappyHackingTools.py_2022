@@ -111,7 +111,7 @@ describe("CtfAgentPanel", () => {
         model: "gpt-4o-mini",
         has_api_key: true,
         api_key_hint: "sk-...abcd",
-        storage_backend: "encrypted-file",
+        storage_backend: "session-memory",
       })
       .mockResolvedValueOnce({
         model: "gpt-4o-mini",
@@ -285,5 +285,85 @@ describe("CtfAgentPanel", () => {
     await waitFor(() => {
       expect(screen.queryByText("初回要約")).toBeNull();
     });
+  });
+
+  it("接続先変更中に保留中だったAI応答が後から会話へ混入しないことと、リモート送信警告が表示されること", async () => {
+    let resolvePendingAsk!: (value: unknown) => void;
+    const pendingAsk = new Promise((resolve) => {
+      resolvePendingAsk = resolve;
+    });
+
+    mockInvoke
+      .mockResolvedValueOnce({
+        base_url: "http://localhost:11434/v1",
+        model: "llama3.1",
+        has_api_key: false,
+        api_key_hint: null,
+        storage_backend: "none",
+      })
+      .mockImplementationOnce(() => pendingAsk)
+      .mockResolvedValueOnce({
+        base_url: "https://api.openai.com/v1",
+        model: "gpt-4o-mini",
+        has_api_key: true,
+        api_key_hint: "sk-...9999",
+        storage_backend: "session-memory",
+      });
+
+    render(
+      <CtfAgentPanel
+        workspace={createCtfWorkspace("Race CTF")}
+        inputText="secret-input"
+        detectedCandidates={[]}
+        latestTransformName={null}
+        latestTransformOutput={null}
+        onSelectTransform={vi.fn()}
+        onRecordAdvice={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText(/ローカルエンドポイント/)).toBeTruthy();
+    });
+
+    // Start an ask request on localhost
+    fireEvent.change(screen.getByLabelText("AIへの相談内容"), {
+      target: { value: "ローカルへの質問" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "AIに相談" }));
+
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("ask_ctf_agent", expect.anything());
+    });
+
+    // While ask is still pending, switch endpoint to remote OpenAI
+    fireEvent.change(screen.getByLabelText("Provider Endpoint (Base URL)"), {
+      target: { value: "https://api.openai.com/v1" },
+    });
+    fireEvent.change(screen.getByLabelText("Model"), {
+      target: { value: "gpt-4o-mini" },
+    });
+    fireEvent.change(screen.getByLabelText("API Key"), {
+      target: { value: "sk-remote-key-9999" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "設定を保存" }));
+
+    // Remote data-transmission warning must now be visible
+    expect(await screen.findByText(/外部プロバイダー .* へ送信します/)).toBeTruthy();
+
+    // Now the stale localhost response arrives -> must be discarded!
+    resolvePendingAsk({
+      model: "llama3.1",
+      summary: "遅延して届いた旧プロバイダーの回答",
+      suggested_transforms: [],
+      next_steps: [],
+      flag_interpretations: [],
+      notes_for_writeup: "",
+      raw_reply: "{}",
+    });
+
+    // Wait a tick and confirm stale response was never added
+    await new Promise((r) => setTimeout(r, 20));
+    expect(screen.queryByText("遅延して届いた旧プロバイダーの回答")).toBeNull();
   });
 });

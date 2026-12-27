@@ -3,11 +3,15 @@ use crate::agent::storage::{AgentSettingsStatus, AgentSettingsStore};
 use crate::AppState;
 use tauri::State;
 
+fn get_store<'a>(state: &'a State<'_, AppState>) -> Result<&'a AgentSettingsStore, String> {
+    state.agent_store.as_ref().map_err(Clone::clone)
+}
+
 #[tauri::command]
 pub fn get_agent_settings(state: State<'_, AppState>) -> Result<AgentSettingsStatus, String> {
-    let store = AgentSettingsStore::default_store(state.config.agent.clone())
-        .map_err(|err| err.to_string())?;
-    store.get_status().map_err(|err| err.to_string())
+    get_store(&state)?
+        .get_status()
+        .map_err(|err| err.to_string())
 }
 
 #[tauri::command]
@@ -17,25 +21,23 @@ pub fn save_agent_settings(
     api_key: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<AgentSettingsStatus, String> {
-    let store = AgentSettingsStore::default_store(state.config.agent.clone())
-        .map_err(|err| err.to_string())?;
-    store
+    get_store(&state)?
         .save_settings(&base_url, &model, api_key.as_deref())
         .map_err(|err| err.to_string())
 }
 
 #[tauri::command]
 pub fn delete_agent_api_key(state: State<'_, AppState>) -> Result<AgentSettingsStatus, String> {
-    let store = AgentSettingsStore::default_store(state.config.agent.clone())
-        .map_err(|err| err.to_string())?;
-    store.delete_api_key().map_err(|err| err.to_string())
+    get_store(&state)?
+        .delete_api_key()
+        .map_err(|err| err.to_string())
 }
 
 #[tauri::command]
 pub fn reset_agent_settings(state: State<'_, AppState>) -> Result<AgentSettingsStatus, String> {
-    let store = AgentSettingsStore::default_store(state.config.agent.clone())
-        .map_err(|err| err.to_string())?;
-    store.reset_settings().map_err(|err| err.to_string())
+    get_store(&state)?
+        .reset_settings()
+        .map_err(|err| err.to_string())
 }
 
 #[tauri::command]
@@ -43,9 +45,7 @@ pub async fn ask_ctf_agent(
     request: CtfAgentRequest,
     state: State<'_, AppState>,
 ) -> Result<CtfAgentResponse, String> {
-    let store = AgentSettingsStore::default_store(state.config.agent.clone())
-        .map_err(|err| err.to_string())?;
-    let credentials = store
+    let credentials = get_store(&state)?
         .load_runtime_credentials()
         .map_err(|err| err.to_string())?;
 

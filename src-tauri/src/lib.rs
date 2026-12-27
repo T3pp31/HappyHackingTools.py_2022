@@ -5,6 +5,7 @@ mod error;
 mod network;
 mod utils;
 
+use agent::storage::AgentSettingsStore;
 use config::AppConfig;
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -21,15 +22,19 @@ pub struct AppState {
     pub config: AppConfig,
     pub http_client: reqwest::Client,
     pub arp_spoof_state: Arc<Mutex<ArpSpoofRuntimeState>>,
+    pub agent_store: Result<AgentSettingsStore, String>,
 }
 
 pub fn run() {
     let config = AppConfig::load().unwrap_or_default();
     let http_client = reqwest::Client::new();
+    let agent_store =
+        AgentSettingsStore::default_store(config.agent.clone()).map_err(|err| err.to_string());
     let state = AppState {
         config,
         http_client,
         arp_spoof_state: Arc::new(Mutex::new(ArpSpoofRuntimeState::default())),
+        agent_store,
     };
 
     tauri::Builder::default()
