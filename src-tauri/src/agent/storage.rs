@@ -333,8 +333,19 @@ impl AgentSettingsStore {
 
     pub fn reset_settings(&self) -> Result<AgentSettingsStatus, AppError> {
         let mut guard = self.lock_state()?;
+        let path = self.settings_path();
+
         match self.load_persisted_settings() {
             Ok(previous) => {
+                let previous_session_key = guard.session_api_key.clone();
+                let previous_session_base_url = guard.session_base_url.clone();
+                let previous_keyring_key =
+                    if previous.api_key_backend == StoredKeyBackend::OsKeyring {
+                        self.keyring.get_secret().ok().flatten()
+                    } else {
+                        None
+                    };
+
                 if previous.api_key_backend == StoredKeyBackend::OsKeyring {
                     self.keyring.delete_secret().map_err(|err| {
                         AppError::Config(format!(
@@ -343,19 +354,40 @@ impl AgentSettingsStore {
                         ))
                     })?;
                 }
-            }
-            Err(_) => {
-                // Settings JSON is corrupted; best-effort keyring cleanup and continue recovery
-                let _ = self.keyring.delete_secret();
-            }
-        }
-        guard.session_api_key = None;
-        guard.session_base_url = None;
-        self.remove_legacy_secret_files()?;
+                guard.session_api_key = None;
+                guard.session_base_url = None;
 
-        let path = self.settings_path();
-        if path.exists() {
-            fs::remove_file(path)?;
+                let remove_result = (|| -> Result<(), AppError> {
+                    self.remove_legacy_secret_files()?;
+                    if path.exists() {
+                        fs::remove_file(&path)?;
+                    }
+                    Ok(())
+                })();
+
+                if let Err(err) = remove_result {
+                    guard.session_api_key = previous_session_key;
+                    guard.session_base_url = previous_session_base_url;
+                    if let Some(old_kr) = previous_keyring_key {
+                        let _ = self.keyring.set_secret(&old_kr);
+                    }
+                    return Err(err);
+                }
+            }
+            Err(AppError::Config(_)) => {
+                // Settings JSON is corrupted: remove the broken file first, then best-effort cleanup
+                if path.exists() {
+                    fs::remove_file(&path)?;
+                }
+                self.remove_legacy_secret_files()?;
+                let _ = self.keyring.delete_secret();
+                guard.session_api_key = None;
+                guard.session_base_url = None;
+            }
+            Err(err) => {
+                // Preserve stored secrets on I/O errors reading settings
+                return Err(err);
+            }
         }
 
         let defaults = self.default_persisted_settings();
@@ -1015,6 +1047,26 @@ mod tests {
         assert!(!reset.has_api_key);
         assert!(!dir.join(SETTINGS_FILENAME).exists());
         assert_eq!(kr_state.lock().unwrap().secret, None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reset_settings_preserves_keyring_secret_when_settings_io_fails() {
+        let dir = create_temp_dir("reset-io-fail");
+        // Make settings_path a directory so reading/removing it fails with I/O error
+        fs::create_dir_all(dir.join(SETTINGS_FILENAME)).unwrap();
+
+        let (mock_kr, kr_state) = MockKeyring::working();
+        kr_state.lock().unwrap().secret = Some("sk-must-not-vanish-1234".to_string());
+        let store =
+            AgentSettingsStore::with_backend(dir.clone(), AgentConfig::default(), Box::new(mock_kr));
+
+        assert!(store.reset_settings().is_err());
+        assert_eq!(
+            kr_state.lock().unwrap().secret.as_deref(),
+            Some("sk-must-not-vanish-1234")
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
