@@ -333,15 +333,21 @@ impl AgentSettingsStore {
 
     pub fn reset_settings(&self) -> Result<AgentSettingsStatus, AppError> {
         let mut guard = self.lock_state()?;
-        let previous = self.load_persisted_settings()?;
-
-        if previous.api_key_backend == StoredKeyBackend::OsKeyring {
-            self.keyring.delete_secret().map_err(|err| {
-                AppError::Config(format!(
-                    "OS Keyring からのAPIキー削除に失敗したため初期化を中止しました: {}",
-                    err
-                ))
-            })?;
+        match self.load_persisted_settings() {
+            Ok(previous) => {
+                if previous.api_key_backend == StoredKeyBackend::OsKeyring {
+                    self.keyring.delete_secret().map_err(|err| {
+                        AppError::Config(format!(
+                            "OS Keyring からのAPIキー削除に失敗したため初期化を中止しました: {}",
+                            err
+                        ))
+                    })?;
+                }
+            }
+            Err(_) => {
+                // Settings JSON is corrupted; best-effort keyring cleanup and continue recovery
+                let _ = self.keyring.delete_secret();
+            }
         }
         guard.session_api_key = None;
         guard.session_base_url = None;
@@ -987,6 +993,28 @@ mod tests {
         assert_eq!(creds_a.base_url, "https://provider-b.example/v1");
         assert_eq!(creds_a.api_key, None);
         assert!(!store_a.get_status().unwrap().has_api_key);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reset_settings_recovers_from_corrupted_settings_json() {
+        let dir = create_temp_dir("corrupted-json");
+        fs::write(dir.join(SETTINGS_FILENAME), "{ invalid json !!!").unwrap();
+
+        let (mock_kr, kr_state) = MockKeyring::working();
+        kr_state.lock().unwrap().secret = Some("sk-leftover-key-1234".to_string());
+        let store =
+            AgentSettingsStore::with_backend(dir.clone(), AgentConfig::default(), Box::new(mock_kr));
+
+        assert!(store.get_status().is_err());
+
+        let reset = store.reset_settings().unwrap();
+        assert_eq!(reset.base_url, "https://api.openai.com/v1");
+        assert_eq!(reset.model, "gpt-4o-mini");
+        assert!(!reset.has_api_key);
+        assert!(!dir.join(SETTINGS_FILENAME).exists());
+        assert_eq!(kr_state.lock().unwrap().secret, None);
 
         let _ = fs::remove_dir_all(&dir);
     }
