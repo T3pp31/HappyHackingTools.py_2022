@@ -178,6 +178,7 @@ export const CtfAgentPanel: React.FC<CtfAgentPanelProps> = ({
   const [exchanges, setExchanges] = useState<AgentExchange[]>([]);
   const [appliedTransformNotice, setAppliedTransformNotice] = useState<string | null>(null);
   const conversationGenerationRef = useRef<number>(0);
+  const isMountedRef = useRef<boolean>(true);
 
   const candidateCount = useMemo(
     () => detectedCandidates.reduce((total, group) => total + group.values.length, 0),
@@ -217,6 +218,7 @@ export const CtfAgentPanel: React.FC<CtfAgentPanelProps> = ({
 
     return () => {
       active = false;
+      isMountedRef.current = false;
       conversationGenerationRef.current += 1;
     };
   }, []);
@@ -323,6 +325,7 @@ export const CtfAgentPanel: React.FC<CtfAgentPanelProps> = ({
           prompt: trimmedPrompt,
           context,
           history,
+          expected_base_url: settings.base_url,
         },
       });
       if (conversationGenerationRef.current !== requestGeneration) {
@@ -346,7 +349,25 @@ export const CtfAgentPanel: React.FC<CtfAgentPanelProps> = ({
       if (conversationGenerationRef.current !== requestGeneration) {
         return;
       }
-      setAskError(getErrorMessage(error, "AIへの相談に失敗しました。"));
+      const message = getErrorMessage(error, "AIへの相談に失敗しました。");
+      if (message.includes("ENDPOINT_MISMATCH")) {
+        invalidateConversation();
+        try {
+          const reloaded = await invoke<AgentSettingsStatus>("get_agent_settings");
+          if (isMountedRef.current) {
+            setSettings(reloaded);
+            setBaseUrlInput(reloaded.base_url);
+            setModelInput(reloaded.model);
+          }
+        } catch {
+          // Reload failure still preserves the mismatch error display below
+        }
+        if (isMountedRef.current) {
+          setAskError(message);
+        }
+        return;
+      }
+      setAskError(message);
     } finally {
       if (conversationGenerationRef.current === requestGeneration) {
         setAsking(false);

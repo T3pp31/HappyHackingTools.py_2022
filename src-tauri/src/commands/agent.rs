@@ -45,6 +45,19 @@ pub async fn ask_ctf_agent(
     request: CtfAgentRequest,
     state: State<'_, AppState>,
 ) -> Result<CtfAgentResponse, String> {
+    if request
+        .expected_base_url
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .is_empty()
+    {
+        return Err(format!(
+            "[{}] 送信先エンドポイントが指定されていないためリクエストを拒否しました。設定を再読み込みしてください。",
+            client::ENDPOINT_MISMATCH_ERROR_CODE
+        ));
+    }
+
     let credentials = get_store(&state)?
         .load_runtime_credentials()
         .map_err(|err| err.to_string())?;

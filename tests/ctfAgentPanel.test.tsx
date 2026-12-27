@@ -366,4 +366,79 @@ describe("CtfAgentPanel", () => {
     await new Promise((r) => setTimeout(r, 20));
     expect(screen.queryByText("遅延して届いた旧プロバイダーの回答")).toBeNull();
   });
+
+  it("expected_base_url不一致エラー時に設定を再読込し会話をクリアしてエラー表示すること", async () => {
+    mockInvoke
+      .mockResolvedValueOnce({
+        base_url: "http://localhost:11434/v1",
+        model: "llama3.1",
+        has_api_key: false,
+        api_key_hint: null,
+        storage_backend: "none",
+      })
+      .mockResolvedValueOnce({
+        model: "llama3.1",
+        summary: "ローカルでの初回回答",
+        suggested_transforms: [],
+        next_steps: [],
+        flag_interpretations: [],
+        notes_for_writeup: "",
+        raw_reply: "{}",
+      })
+      .mockRejectedValueOnce(
+        "[ENDPOINT_MISMATCH] 表示中の接続先が最新の保存設定と一致しません。設定を再読み込みして接続先を確認してから再送信してください。",
+      )
+      .mockResolvedValueOnce({
+        base_url: "https://api.openai.com/v1",
+        model: "gpt-4o-mini",
+        has_api_key: true,
+        api_key_hint: "sk-...5678",
+        storage_backend: "os-keyring",
+      });
+
+    render(
+      <CtfAgentPanel
+        workspace={createCtfWorkspace("Multi-Instance CTF")}
+        inputText="sample"
+        detectedCandidates={[]}
+        latestTransformName={null}
+        latestTransformOutput={null}
+        onSelectTransform={vi.fn()}
+        onRecordAdvice={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText(/ローカルエンドポイント/)).toBeTruthy();
+    });
+
+    // First ask succeeds on localhost
+    fireEvent.change(screen.getByLabelText("AIへの相談内容"), {
+      target: { value: "初回質問" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "AIに相談" }));
+    expect(await screen.findByText("ローカルでの初回回答")).toBeTruthy();
+
+    // Second ask hits ENDPOINT_MISMATCH because another instance changed endpoint to OpenAI
+    fireEvent.change(screen.getByLabelText("AIへの相談内容"), {
+      target: { value: "別インスタンス変更後の質問" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "AIに相談" }));
+
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith(
+        "ask_ctf_agent",
+        expect.objectContaining({
+          request: expect.objectContaining({
+            expected_base_url: "http://localhost:11434/v1",
+          }),
+        }),
+      );
+    });
+
+    // Settings reloaded -> remote warning shown, previous conversation cleared, error visible
+    expect(await screen.findByText(/外部プロバイダー .* へ送信します/)).toBeTruthy();
+    expect(screen.queryByText("ローカルでの初回回答")).toBeNull();
+    expect(screen.getByText(/ENDPOINT_MISMATCH/)).toBeTruthy();
+  });
 });

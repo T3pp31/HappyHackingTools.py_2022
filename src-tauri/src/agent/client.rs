@@ -6,6 +6,7 @@ use std::time::Duration;
 
 const MAX_HISTORY_MESSAGES: usize = 16;
 const MAX_RESPONSE_BODY_BYTES: usize = 2 * 1024 * 1024;
+pub const ENDPOINT_MISMATCH_ERROR_CODE: &str = "ENDPOINT_MISMATCH";
 
 pub fn build_agent_http_client() -> Result<Client, AppError> {
     Client::builder()
@@ -96,6 +97,8 @@ pub struct CtfAgentRequest {
     pub context: CtfAgentContext,
     #[serde(default)]
     pub history: Vec<CtfAgentMessage>,
+    #[serde(default)]
+    pub expected_base_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -446,6 +449,15 @@ pub async fn ask_ctf_agent(
     }
 
     let endpoint = resolve_chat_completions_url(&credentials.base_url)?;
+    if let Some(expected_base_url) = request.expected_base_url.as_deref() {
+        let expected_endpoint = resolve_chat_completions_url(expected_base_url).ok();
+        if expected_endpoint.as_deref() != Some(endpoint.as_str()) {
+            return Err(AppError::Agent(format!(
+                "[{}] 表示中の接続先が最新の保存設定と一致しません。設定を再読み込みして接続先を確認してから再送信してください。",
+                ENDPOINT_MISMATCH_ERROR_CODE
+            )));
+        }
+    }
     let local = is_local_endpoint(&credentials.base_url);
     if !local && credentials.api_key.as_deref().unwrap_or("").trim().is_empty() {
         return Err(AppError::Agent(
@@ -625,6 +637,7 @@ mod tests {
             prompt: "テスト".to_string(),
             context: CtfAgentContext::default(),
             history: vec![],
+            expected_base_url: None,
         };
 
         let err = ask_ctf_agent(&client, &creds, &request, 5_000, 8_000)
@@ -735,6 +748,7 @@ mod tests {
                 ..Default::default()
             },
             history: vec![],
+            expected_base_url: Some(creds.base_url.clone()),
         };
 
         let result = ask_ctf_agent(&client, &creds, &request, 5_000, 8_000)
@@ -761,6 +775,7 @@ mod tests {
             prompt: "分析して".to_string(),
             context: CtfAgentContext::default(),
             history: vec![],
+            expected_base_url: Some(creds.base_url.clone()),
         };
 
         let err = ask_ctf_agent(&client, &creds, &request, 5_000, 8_000)
@@ -876,6 +891,7 @@ mod tests {
             prompt: "追質問".to_string(),
             context: CtfAgentContext::default(),
             history,
+            expected_base_url: Some(creds.base_url.clone()),
         };
 
         let result = ask_ctf_agent(&client, &creds, &request, 5_000, 8_000)
@@ -924,6 +940,7 @@ mod tests {
                 prompt: "テスト".to_string(),
                 context: CtfAgentContext::default(),
                 history: vec![],
+                expected_base_url: None,
             };
 
             let err = ask_ctf_agent(&client, &creds, &request, 5_000, 8_000)
@@ -962,6 +979,7 @@ mod tests {
                 prompt: "テスト".to_string(),
                 context: CtfAgentContext::default(),
                 history: vec![],
+                expected_base_url: None,
             };
 
             let err = ask_ctf_agent(&client, &creds, &request, 5_000, 8_000)
@@ -1000,6 +1018,7 @@ mod tests {
                 prompt: "テスト".to_string(),
                 context: CtfAgentContext::default(),
                 history: vec![],
+                expected_base_url: None,
             };
 
             let err = ask_ctf_agent(&client, &creds, &request, 5_000, 8_000)
@@ -1051,6 +1070,7 @@ mod tests {
             prompt: "秘密の相談".to_string(),
             context: CtfAgentContext::default(),
             history: vec![],
+            expected_base_url: None,
         };
 
         let err = ask_ctf_agent(&client, &creds, &request, 5_000, 8_000)
@@ -1111,6 +1131,7 @@ mod tests {
             prompt: "BOMテスト".to_string(),
             context: CtfAgentContext::default(),
             history: vec![],
+            expected_base_url: Some(creds.base_url.clone()),
         };
 
         let result = ask_ctf_agent(&client, &creds, &request, 5_000, 8_000)
@@ -1121,5 +1142,65 @@ mod tests {
         assert_eq!(result.model, "bom-model");
         assert_eq!(result.summary, "BOM付き応答の解析に成功");
         assert_eq!(result.next_steps, vec!["手順1"]);
+    }
+
+    #[tokio::test]
+    async fn ask_ctf_agent_rejects_mismatched_expected_base_url_before_sending() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_hit = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let server_hit_clone = std::sync::Arc::clone(&server_hit);
+
+        let server = tokio::spawn(async move {
+            if let Ok(Ok((mut socket, _))) =
+                tokio::time::timeout(Duration::from_millis(250), listener.accept()).await
+            {
+                server_hit_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = socket.read(&mut buf).await;
+            }
+        });
+
+        let client = build_agent_http_client().unwrap();
+        let cases = [
+            // Different host (e.g. localhost vs remote)
+            (
+                format!("http://{}/v1", addr),
+                "https://api.openai.com/v1".to_string(),
+            ),
+            // Different path
+            (
+                format!("http://{}/v2", addr),
+                format!("http://{}/v1", addr),
+            ),
+            // Different query parameter
+            (
+                format!("http://{}/v1?tenant=b", addr),
+                format!("http://{}/v1?tenant=a", addr),
+            ),
+        ];
+
+        for (actual_url, expected_url) in cases {
+            let creds = RuntimeAgentCredentials {
+                base_url: actual_url,
+                model: "mock-model".to_string(),
+                api_key: None,
+            };
+            let request = CtfAgentRequest {
+                prompt: "秘密の相談".to_string(),
+                context: CtfAgentContext::default(),
+                history: vec![],
+                expected_base_url: Some(expected_url),
+            };
+
+            let err = ask_ctf_agent(&client, &creds, &request, 5_000, 8_000)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(ENDPOINT_MISMATCH_ERROR_CODE));
+        }
+
+        server.await.unwrap();
+        assert!(!server_hit.load(std::sync::atomic::Ordering::SeqCst));
     }
 }

@@ -177,6 +177,7 @@ export interface CtfAgentRequest {
   prompt: string;
   context: CtfAgentContext;
   history: CtfAgentMessage[];
+  expected_base_url: string;
 }
 
 export interface SuggestedTransform {
