@@ -1,4 +1,4 @@
-use crate::agent::storage::RuntimeAgentCredentials;
+use crate::agent::storage::{is_loopback_host, RuntimeAgentCredentials};
 use crate::error::AppError;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -156,12 +156,22 @@ struct StructuredAgentReply {
 }
 
 pub fn resolve_chat_completions_url(base_url: &str) -> Result<String, AppError> {
-    let trimmed = base_url.trim().trim_end_matches('/');
-    let parsed = reqwest::Url::parse(trimmed).map_err(|_| {
+    let trimmed = base_url.trim();
+    let mut parsed = reqwest::Url::parse(trimmed).map_err(|_| {
         AppError::Agent("Provider Endpoint の URL 形式が不正です。".to_string())
     })?;
+    let host = parsed.host_str().ok_or_else(|| {
+        AppError::Agent("Provider Endpoint にホスト名が含まれていません。".to_string())
+    })?;
     match parsed.scheme() {
-        "http" | "https" => {}
+        "https" => {}
+        "http" if is_loopback_host(host) => {}
+        "http" => {
+            return Err(AppError::Agent(
+                "リモート接続先には https:// を使用してください（http:// は localhost / 127.0.0.1 / ::1 のみ許可されます）。"
+                    .to_string(),
+            ));
+        }
         _ => {
             return Err(AppError::Agent(
                 "Provider Endpoint は http:// または https:// のみ対応しています。".to_string(),
@@ -169,19 +179,30 @@ pub fn resolve_chat_completions_url(base_url: &str) -> Result<String, AppError> 
         }
     }
 
-    if trimmed.ends_with("/chat/completions") {
-        Ok(trimmed.to_string())
+    let trimmed_path = parsed.path().trim_end_matches('/');
+    let next_path = if trimmed_path.ends_with("/chat/completions") {
+        trimmed_path.to_string()
+    } else if trimmed_path.is_empty() {
+        "/chat/completions".to_string()
     } else {
-        Ok(format!("{}/chat/completions", trimmed))
-    }
+        format!("{}/chat/completions", trimmed_path)
+    };
+    parsed.set_path(&next_path);
+    Ok(parsed.to_string())
 }
 
 pub fn is_local_endpoint(base_url: &str) -> bool {
     reqwest::Url::parse(base_url)
         .ok()
-        .and_then(|url| url.host_str().map(|host| host.to_ascii_lowercase()))
-        .map(|host| matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1" | "[::1]"))
+        .and_then(|url| url.host_str().map(is_loopback_host))
         .unwrap_or(false)
+}
+
+fn redact_secret(text: &str, secret: Option<&str>) -> String {
+    match secret.map(str::trim).filter(|key| !key.is_empty()) {
+        Some(key) => text.replace(key, "[REDACTED]"),
+        None => text.to_string(),
+    }
 }
 
 pub fn truncate_chars(value: &str, max_chars: usize) -> String {
@@ -471,10 +492,11 @@ pub async fn ask_ctf_agent(
             })
             .unwrap_or_else(|| truncate_chars(body_text.trim(), 200));
 
+        let redacted_detail = redact_secret(&sanitized_detail, credentials.api_key.as_deref());
         return Err(AppError::Agent(format!(
             "LLM API エラー (HTTP {}): {}",
             status.as_u16(),
-            sanitized_detail
+            redacted_detail
         )));
     }
 
@@ -504,7 +526,7 @@ mod tests {
     use tokio::net::TcpListener;
 
     #[test]
-    fn resolve_chat_completions_url_handles_base_and_full_paths() {
+    fn resolve_chat_completions_url_handles_base_full_paths_and_query_params() {
         assert_eq!(
             resolve_chat_completions_url("https://api.openai.com/v1").unwrap(),
             "https://api.openai.com/v1/chat/completions"
@@ -513,6 +535,60 @@ mod tests {
             resolve_chat_completions_url("http://localhost:11434/v1/chat/completions/").unwrap(),
             "http://localhost:11434/v1/chat/completions"
         );
+        assert_eq!(
+            resolve_chat_completions_url(
+                "https://example.openai.azure.com/openai/deployments/gpt4?api-version=2024-02-15"
+            )
+            .unwrap(),
+            "https://example.openai.azure.com/openai/deployments/gpt4/chat/completions?api-version=2024-02-15"
+        );
+        assert!(resolve_chat_completions_url("http://api.example.com/v1").is_err());
+    }
+
+    #[tokio::test]
+    async fn ask_ctf_agent_redacts_api_key_echoed_in_error_response() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let secret = "sk-leaked-error-secret-9999";
+
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buffer = vec![0u8; 16384];
+            let _ = socket.read(&mut buffer).await.unwrap();
+            let response_json = serde_json::json!({
+                "error": {
+                    "message": format!("Invalid API key provided: {}", secret)
+                }
+            })
+            .to_string();
+            let http_response = format!(
+                "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                response_json.len(),
+                response_json
+            );
+            socket.write_all(http_response.as_bytes()).await.unwrap();
+        });
+
+        let client = Client::new();
+        let creds = RuntimeAgentCredentials {
+            base_url: format!("http://{}/v1", addr),
+            model: "mock-gpt".to_string(),
+            api_key: Some(secret.to_string()),
+        };
+        let request = CtfAgentRequest {
+            prompt: "テスト".to_string(),
+            context: CtfAgentContext::default(),
+            history: vec![],
+        };
+
+        let err = ask_ctf_agent(&client, &creds, &request, 5_000, 8_000)
+            .await
+            .unwrap_err()
+            .to_string();
+        server.await.unwrap();
+
+        assert!(!err.contains(secret));
+        assert!(err.contains("[REDACTED]"));
     }
 
     #[test]
