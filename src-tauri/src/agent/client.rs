@@ -1,0 +1,649 @@
+use crate::agent::storage::RuntimeAgentCredentials;
+use crate::error::AppError;
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+use std::time::Duration;
+
+const SYSTEM_PROMPT: &str = r#"あなたは HappyHackingTools に組み込まれた Local-first CTF 解析アシスタントです。
+必ず日本語で回答してください。
+
+役割と安全制約:
+- 提供された CTF Workspace のメモ、解析対象テキスト、自動検出候補、操作履歴をもとに、分析・変換候補の提案・次の調査手順・flag候補の解釈・writeup用メモ支援を行います。
+- ネットワーク攻撃、ARP Spoofing、無許可スキャン、自動エクスプロイト等の攻撃処理を実行・指示してはいけません。あくまでローカルでの分析・提案・記録支援に限定してください。
+- 利用可能なアプリ内変換一覧 (available_transforms) に合致する変換がある場合は、その transform_id と label を優先して提案してください。
+
+出力フォーマット:
+可能な限り次の JSON オブジェクトのみを返してください（Markdownコードフェンスは不要です）:
+{
+  "summary": "現在の解析状況と仮説の簡潔な要約（日本語）",
+  "suggested_transforms": [
+    {
+      "transform_id": "アプリ内変換ID（該当なしの場合は null）",
+      "label": "変換名",
+      "reason": "この変換を試すべき理由（日本語）"
+    }
+  ],
+  "next_steps": [
+    "次に取るべき具体的な調査手順（日本語）"
+  ],
+  "flag_interpretations": [
+    {
+      "candidate": "対象のflag候補または重要文字列",
+      "assessment": "妥当性・意味・追加確認ポイント（日本語）"
+    }
+  ],
+  "notes_for_writeup": "Workspace Memo や操作履歴に追記しておくとよい要点（日本語・任意）"
+}"#;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CtfAgentTransformOption {
+    pub id: String,
+    pub label: String,
+    pub category: String,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CtfAgentCandidateGroup {
+    pub kind: String,
+    pub values: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CtfAgentOperationSummary {
+    pub name: String,
+    pub status: String,
+    pub input_summary: String,
+    pub output_summary: String,
+    pub notes: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CtfAgentMessage {
+    pub role: String,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct CtfAgentContext {
+    pub challenge_name: String,
+    pub category: Option<String>,
+    pub notes: String,
+    pub input_text: String,
+    pub latest_transform_name: Option<String>,
+    pub latest_transform_output: Option<String>,
+    #[serde(default)]
+    pub detected_candidates: Vec<CtfAgentCandidateGroup>,
+    #[serde(default)]
+    pub recent_operations: Vec<CtfAgentOperationSummary>,
+    #[serde(default)]
+    pub available_transforms: Vec<CtfAgentTransformOption>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CtfAgentRequest {
+    pub prompt: String,
+    pub context: CtfAgentContext,
+    #[serde(default)]
+    pub history: Vec<CtfAgentMessage>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SuggestedTransform {
+    pub transform_id: Option<String>,
+    pub label: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FlagInterpretation {
+    pub candidate: String,
+    pub assessment: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CtfAgentResponse {
+    pub model: String,
+    pub summary: String,
+    pub suggested_transforms: Vec<SuggestedTransform>,
+    pub next_steps: Vec<String>,
+    pub flag_interpretations: Vec<FlagInterpretation>,
+    pub notes_for_writeup: String,
+    pub raw_reply: String,
+}
+
+#[derive(Debug, Serialize)]
+struct ChatCompletionPayload {
+    model: String,
+    messages: Vec<ChatCompletionMessage>,
+    temperature: f32,
+}
+
+#[derive(Debug, Serialize)]
+struct ChatCompletionMessage {
+    role: String,
+    content: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ChatCompletionApiResponse {
+    model: Option<String>,
+    choices: Vec<ChatCompletionChoice>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ChatCompletionChoice {
+    message: ChatCompletionReplyMessage,
+}
+
+#[derive(Debug, Deserialize)]
+struct ChatCompletionReplyMessage {
+    content: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct StructuredAgentReply {
+    #[serde(default)]
+    summary: String,
+    #[serde(default)]
+    suggested_transforms: Vec<SuggestedTransform>,
+    #[serde(default)]
+    next_steps: Vec<String>,
+    #[serde(default)]
+    flag_interpretations: Vec<FlagInterpretation>,
+    #[serde(default)]
+    notes_for_writeup: String,
+}
+
+pub fn resolve_chat_completions_url(base_url: &str) -> Result<String, AppError> {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    let parsed = reqwest::Url::parse(trimmed).map_err(|_| {
+        AppError::Agent("Provider Endpoint の URL 形式が不正です。".to_string())
+    })?;
+    match parsed.scheme() {
+        "http" | "https" => {}
+        _ => {
+            return Err(AppError::Agent(
+                "Provider Endpoint は http:// または https:// のみ対応しています。".to_string(),
+            ));
+        }
+    }
+
+    if trimmed.ends_with("/chat/completions") {
+        Ok(trimmed.to_string())
+    } else {
+        Ok(format!("{}/chat/completions", trimmed))
+    }
+}
+
+pub fn is_local_endpoint(base_url: &str) -> bool {
+    reqwest::Url::parse(base_url)
+        .ok()
+        .and_then(|url| url.host_str().map(|host| host.to_ascii_lowercase()))
+        .map(|host| matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1" | "[::1]"))
+        .unwrap_or(false)
+}
+
+pub fn truncate_chars(value: &str, max_chars: usize) -> String {
+    let mut chars = value.chars();
+    let collected: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{}...(truncated)", collected)
+    } else {
+        collected
+    }
+}
+
+pub fn build_context_message(context: &CtfAgentContext, max_chars: usize) -> String {
+    let mut sections = Vec::new();
+    sections.push(format!(
+        "Challenge: {}",
+        if context.challenge_name.trim().is_empty() {
+            "Untitled Challenge"
+        } else {
+            context.challenge_name.trim()
+        }
+    ));
+
+    if let Some(category) = context.category.as_deref().filter(|c| !c.trim().is_empty()) {
+        sections.push(format!("Category: {}", category.trim()));
+    }
+
+    if !context.notes.trim().is_empty() {
+        sections.push(format!(
+            "Workspace Notes:\n{}",
+            truncate_chars(context.notes.trim(), 2_000)
+        ));
+    }
+
+    if !context.input_text.trim().is_empty() {
+        sections.push(format!(
+            "Input Text:\n{}",
+            truncate_chars(context.input_text.trim(), 4_000)
+        ));
+    }
+
+    if let (Some(name), Some(output)) = (
+        context.latest_transform_name.as_deref(),
+        context.latest_transform_output.as_deref(),
+    ) {
+        if !output.trim().is_empty() {
+            sections.push(format!(
+                "Latest Transform ({}):\n{}",
+                name,
+                truncate_chars(output.trim(), 2_000)
+            ));
+        }
+    }
+
+    let non_empty_candidates: Vec<String> = context
+        .detected_candidates
+        .iter()
+        .filter(|group| !group.values.is_empty())
+        .map(|group| {
+            let values = group
+                .values
+                .iter()
+                .take(10)
+                .map(|v| truncate_chars(v, 200))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("- {}: {}", group.kind, values)
+        })
+        .collect();
+    if !non_empty_candidates.is_empty() {
+        sections.push(format!(
+            "Detected Candidates:\n{}",
+            non_empty_candidates.join("\n")
+        ));
+    }
+
+    if !context.recent_operations.is_empty() {
+        let ops = context
+            .recent_operations
+            .iter()
+            .take(10)
+            .map(|op| {
+                format!(
+                    "- {} [{}] input={} | output={} | notes={}",
+                    op.name,
+                    op.status,
+                    truncate_chars(&op.input_summary, 120),
+                    truncate_chars(&op.output_summary, 160),
+                    truncate_chars(&op.notes, 160)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        sections.push(format!("Recent Operations:\n{}", ops));
+    }
+
+    if !context.available_transforms.is_empty() {
+        let transforms = context
+            .available_transforms
+            .iter()
+            .map(|t| format!("- {} ({}) [{}]: {}", t.id, t.label, t.category, t.description))
+            .collect::<Vec<_>>()
+            .join("\n");
+        sections.push(format!("Available In-App Transforms:\n{}", transforms));
+    }
+
+    truncate_chars(&sections.join("\n\n"), max_chars)
+}
+
+pub fn parse_agent_reply(model: String, raw_reply: String) -> CtfAgentResponse {
+    let trimmed = raw_reply.trim();
+    let candidate_json = extract_json_object(trimmed);
+
+    if let Some(json_str) = candidate_json {
+        if let Ok(parsed) = serde_json::from_str::<StructuredAgentReply>(json_str) {
+            let summary = if parsed.summary.trim().is_empty() {
+                trimmed.to_string()
+            } else {
+                parsed.summary.trim().to_string()
+            };
+            return CtfAgentResponse {
+                model,
+                summary,
+                suggested_transforms: parsed.suggested_transforms,
+                next_steps: parsed.next_steps,
+                flag_interpretations: parsed.flag_interpretations,
+                notes_for_writeup: parsed.notes_for_writeup.trim().to_string(),
+                raw_reply: trimmed.to_string(),
+            };
+        }
+    }
+
+    CtfAgentResponse {
+        model,
+        summary: trimmed.to_string(),
+        suggested_transforms: Vec::new(),
+        next_steps: Vec::new(),
+        flag_interpretations: Vec::new(),
+        notes_for_writeup: String::new(),
+        raw_reply: trimmed.to_string(),
+    }
+}
+
+fn extract_json_object(text: &str) -> Option<&str> {
+    let unfenced = if let Some(rest) = text.strip_prefix("```json") {
+        rest.trim().strip_suffix("```").unwrap_or(rest).trim()
+    } else if let Some(rest) = text.strip_prefix("```") {
+        rest.trim().strip_suffix("```").unwrap_or(rest).trim()
+    } else {
+        text
+    };
+
+    if unfenced.starts_with('{') && unfenced.ends_with('}') {
+        return Some(unfenced);
+    }
+
+    let start = unfenced.find('{')?;
+    let end = unfenced.rfind('}')?;
+    if end > start {
+        Some(&unfenced[start..=end])
+    } else {
+        None
+    }
+}
+
+fn extract_content_text(value: Option<serde_json::Value>) -> Option<String> {
+    match value? {
+        serde_json::Value::String(text) => Some(text),
+        serde_json::Value::Array(parts) => {
+            let joined = parts
+                .into_iter()
+                .filter_map(|part| {
+                    part.get("text")
+                        .and_then(|t| t.as_str())
+                        .map(ToOwned::to_owned)
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            if joined.trim().is_empty() {
+                None
+            } else {
+                Some(joined)
+            }
+        }
+        _ => None,
+    }
+}
+
+pub async fn ask_ctf_agent(
+    http_client: &Client,
+    credentials: &RuntimeAgentCredentials,
+    request: &CtfAgentRequest,
+    timeout_ms: u64,
+    max_context_chars: usize,
+) -> Result<CtfAgentResponse, AppError> {
+    let prompt = request.prompt.trim();
+    if prompt.is_empty() {
+        return Err(AppError::Agent("AIへの質問を入力してください。".to_string()));
+    }
+
+    let endpoint = resolve_chat_completions_url(&credentials.base_url)?;
+    let local = is_local_endpoint(&credentials.base_url);
+    if !local && credentials.api_key.as_deref().unwrap_or("").trim().is_empty() {
+        return Err(AppError::Agent(
+            "APIキーが未設定です。AI Assistant の設定パネルからAPIキーを登録してください。"
+                .to_string(),
+        ));
+    }
+
+    let mut messages = Vec::new();
+    messages.push(ChatCompletionMessage {
+        role: "system".to_string(),
+        content: SYSTEM_PROMPT.to_string(),
+    });
+
+    let context_block = build_context_message(&request.context, max_context_chars);
+    messages.push(ChatCompletionMessage {
+        role: "system".to_string(),
+        content: format!("現在の CTF Workspace コンテキスト:\n{}", context_block),
+    });
+
+    for item in request.history.iter().rev().take(8).rev() {
+        let role = match item.role.as_str() {
+            "user" | "assistant" => item.role.clone(),
+            _ => continue,
+        };
+        let content = item.content.trim();
+        if !content.is_empty() {
+            messages.push(ChatCompletionMessage {
+                role,
+                content: truncate_chars(content, 2_000),
+            });
+        }
+    }
+
+    messages.push(ChatCompletionMessage {
+        role: "user".to_string(),
+        content: truncate_chars(prompt, 4_000),
+    });
+
+    let payload = ChatCompletionPayload {
+        model: credentials.model.clone(),
+        messages,
+        temperature: 0.2,
+    };
+
+    let mut req_builder = http_client
+        .post(&endpoint)
+        .timeout(Duration::from_millis(timeout_ms))
+        .header("Content-Type", "application/json");
+
+    if let Some(api_key) = credentials
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+    {
+        req_builder = req_builder.bearer_auth(api_key);
+    }
+
+    let response = req_builder.json(&payload).send().await.map_err(|err| {
+        if err.is_timeout() {
+            AppError::Agent("LLM API の応答がタイムアウトしました。".to_string())
+        } else if err.is_connect() {
+            AppError::Agent(
+                "LLM API エンドポイントに接続できませんでした。Base URL を確認してください。"
+                    .to_string(),
+            )
+        } else {
+            AppError::Agent("LLM API リクエストの送信に失敗しました。".to_string())
+        }
+    })?;
+
+    let status = response.status();
+    let body_text = response.text().await.map_err(|_| {
+        AppError::Agent("LLM API レスポンスの読み取りに失敗しました。".to_string())
+    })?;
+
+    if !status.is_success() {
+        let sanitized_detail = serde_json::from_str::<serde_json::Value>(&body_text)
+            .ok()
+            .and_then(|v| {
+                v.get("error")
+                    .and_then(|e| e.get("message"))
+                    .and_then(|m| m.as_str())
+                    .map(ToOwned::to_owned)
+            })
+            .unwrap_or_else(|| truncate_chars(body_text.trim(), 200));
+
+        return Err(AppError::Agent(format!(
+            "LLM API エラー (HTTP {}): {}",
+            status.as_u16(),
+            sanitized_detail
+        )));
+    }
+
+    let parsed: ChatCompletionApiResponse = serde_json::from_str(&body_text).map_err(|_| {
+        AppError::Agent(
+            "LLM API レスポンスのJSON解析に失敗しました。OpenAI互換エンドポイントか確認してください。"
+                .to_string(),
+        )
+    })?;
+
+    let reply_text = parsed
+        .choices
+        .into_iter()
+        .next()
+        .and_then(|choice| extract_content_text(choice.message.content))
+        .filter(|text| !text.trim().is_empty())
+        .ok_or_else(|| AppError::Agent("LLM から空の応答が返されました。".to_string()))?;
+
+    let resolved_model = parsed.model.unwrap_or_else(|| credentials.model.clone());
+    Ok(parse_agent_reply(resolved_model, reply_text))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn resolve_chat_completions_url_handles_base_and_full_paths() {
+        assert_eq!(
+            resolve_chat_completions_url("https://api.openai.com/v1").unwrap(),
+            "https://api.openai.com/v1/chat/completions"
+        );
+        assert_eq!(
+            resolve_chat_completions_url("http://localhost:11434/v1/chat/completions/").unwrap(),
+            "http://localhost:11434/v1/chat/completions"
+        );
+    }
+
+    #[test]
+    fn is_local_endpoint_detects_loopback_hosts() {
+        assert!(is_local_endpoint("http://localhost:11434/v1"));
+        assert!(is_local_endpoint("http://127.0.0.1:8000/v1"));
+        assert!(!is_local_endpoint("https://api.openai.com/v1"));
+    }
+
+    #[test]
+    fn parse_agent_reply_parses_fenced_json_and_falls_back_for_plain_text() {
+        let fenced = r#"```json
+{
+  "summary": "Base64文字列が含まれています。",
+  "suggested_transforms": [
+    { "transform_id": "base64-decode", "label": "Base64 Decode", "reason": "末尾に=パディングがあるため" }
+  ],
+  "next_steps": ["Base64 Decodeを実行する"],
+  "flag_interpretations": [
+    { "candidate": "flag{demo}", "assessment": "標準的なflag形式です" }
+  ],
+  "notes_for_writeup": "Base64デコードでflag候補を確認"
+}
+```"#;
+
+        let parsed = parse_agent_reply("gpt-4o-mini".to_string(), fenced.to_string());
+        assert_eq!(parsed.summary, "Base64文字列が含まれています。");
+        assert_eq!(parsed.suggested_transforms.len(), 1);
+        assert_eq!(
+            parsed.suggested_transforms[0].transform_id.as_deref(),
+            Some("base64-decode")
+        );
+        assert_eq!(parsed.next_steps, vec!["Base64 Decodeを実行する"]);
+        assert_eq!(parsed.flag_interpretations.len(), 1);
+
+        let fallback = parse_agent_reply("local-model".to_string(), "まずはBase64を試してください。".to_string());
+        assert_eq!(fallback.summary, "まずはBase64を試してください。");
+        assert!(fallback.suggested_transforms.is_empty());
+    }
+
+    #[tokio::test]
+    async fn ask_ctf_agent_calls_openai_compatible_endpoint() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buffer = vec![0u8; 16384];
+            let n = socket.read(&mut buffer).await.unwrap();
+            let req_text = String::from_utf8_lossy(&buffer[..n]).to_string();
+            assert!(req_text.starts_with("POST /v1/chat/completions HTTP/1.1"));
+            assert!(req_text.contains("authorization: Bearer sk-mock-1234567890")
+                || req_text.contains("Authorization: Bearer sk-mock-1234567890"));
+
+            let response_json = serde_json::json!({
+                "model": "mock-gpt",
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "content": serde_json::json!({
+                            "summary": "入力はBase64エンコードされたflag候補です。",
+                            "suggested_transforms": [{
+                                "transform_id": "base64-decode",
+                                "label": "Base64 Decode",
+                                "reason": "Base64文字集合とパディングに一致"
+                            }],
+                            "next_steps": ["Base64 Decodeを実行して平文を確認"],
+                            "flag_interpretations": [{
+                                "candidate": "flag{hello}",
+                                "assessment": "有効なflag形式候補"
+                            }],
+                            "notes_for_writeup": "Base64変換で解決"
+                        }).to_string()
+                    }
+                }]
+            })
+            .to_string();
+
+            let http_response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                response_json.len(),
+                response_json
+            );
+            socket.write_all(http_response.as_bytes()).await.unwrap();
+        });
+
+        let client = Client::new();
+        let creds = RuntimeAgentCredentials {
+            base_url: format!("http://{}/v1", addr),
+            model: "mock-gpt".to_string(),
+            api_key: Some("sk-mock-1234567890".to_string()),
+        };
+        let request = CtfAgentRequest {
+            prompt: "次に試すべき変換を教えて".to_string(),
+            context: CtfAgentContext {
+                challenge_name: "Crypto 101".to_string(),
+                input_text: "ZmxhZ3toZWxsb30=".to_string(),
+                ..Default::default()
+            },
+            history: vec![],
+        };
+
+        let result = ask_ctf_agent(&client, &creds, &request, 5_000, 8_000)
+            .await
+            .unwrap();
+        server.await.unwrap();
+
+        assert_eq!(result.model, "mock-gpt");
+        assert_eq!(result.summary, "入力はBase64エンコードされたflag候補です。");
+        assert_eq!(result.suggested_transforms.len(), 1);
+        assert_eq!(result.next_steps.len(), 1);
+        assert_eq!(result.flag_interpretations.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn ask_ctf_agent_requires_api_key_for_remote_endpoint() {
+        let client = Client::new();
+        let creds = RuntimeAgentCredentials {
+            base_url: "https://api.openai.com/v1".to_string(),
+            model: "gpt-4o-mini".to_string(),
+            api_key: None,
+        };
+        let request = CtfAgentRequest {
+            prompt: "分析して".to_string(),
+            context: CtfAgentContext::default(),
+            history: vec![],
+        };
+
+        let err = ask_ctf_agent(&client, &creds, &request, 5_000, 8_000)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("APIキーが未設定"));
+    }
+}

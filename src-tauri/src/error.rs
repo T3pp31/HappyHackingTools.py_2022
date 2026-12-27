@@ -15,6 +15,9 @@ pub enum AppError {
     #[error("Config error: {0}")]
     Config(String),
 
+    #[error("Agent error: {0}")]
+    Agent(String),
+
     #[error("ARP spoof error: {0}")]
     ArpSpoof(String),
 

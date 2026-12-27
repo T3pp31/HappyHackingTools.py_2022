@@ -35,3 +35,9 @@ max_strings = 200
 min_string_len = 4
 magic_bytes_len = 16
 max_flag_candidates = 50
+
+[agent]
+default_base_url = "https://api.openai.com/v1"
+default_model = "gpt-4o-mini"
+timeout_ms = 60000
+max_context_chars = 16000

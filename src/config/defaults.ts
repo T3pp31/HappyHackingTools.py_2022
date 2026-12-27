@@ -18,3 +18,8 @@ export const ARP_SPOOF_DEFAULTS = {
 };
 
 export const NPCAP_DOWNLOAD_URL = "https://npcap.com/#download";
+
+export const AGENT_DEFAULTS = {
+  baseUrl: "https://api.openai.com/v1",
+  model: "gpt-4o-mini",
+};

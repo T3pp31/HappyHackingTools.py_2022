@@ -52,6 +52,7 @@ The owner of this repository assumes no responsibility whatsoever.
 | Artifact Analyzer | 配布ファイルのバイナリ表示、文字列抽出、メタ情報確認などの初動解析 |
 | Flag Candidate Detection | 解析結果や入力テキストから flag 形式らしい候補を抽出・整理 |
 | Writeup Export | 解法メモ、コマンド履歴、発見した flag 候補を writeup として出力 |
+| AI Assistant (CTF Agent) | OpenAI 互換 API を使って、Workspace コンテキストから変換候補・次の調査手順・flag 候補の解釈を日本語で提案 |
 
 ### Advanced / Network Lab / Legacy・Experimental
 
@@ -72,9 +73,10 @@ HappyHackingTools.py_2022/
 ├── src/                          # フロントエンド (React/TypeScript)
 │   ├── components/               # 共通 UI コンポーネント
 │   │   ├── Layout/
-│   │   └── common/
+│   │   ├── common/
+│   │   └── ctf/                  # CTF AI Assistant パネル等
 │   ├── features/
-│   │   └── ctf/                  # CTF 解法ロジック (変換・検出・Writeup等)
+│   │   └── ctf/                  # CTF 解法ロジック (変換・検出・Writeup・AI連携等)
 │   ├── pages/                    # ページコンポーネント
 │   ├── config/                   # フロントエンド設定 (defaults.ts)
 │   ├── hooks/                    # カスタム React フック
@@ -82,6 +84,7 @@ HappyHackingTools.py_2022/
 │   └── styles/                   # スタイルシート
 ├── src-tauri/                    # バックエンド (Rust/Tauri)
 │   ├── src/
+│   │   ├── agent/                # OpenAI 互換 LLM クライアント・API キー安全保存
 │   │   ├── commands/             # Tauri コマンド (IPC ハンドラ)
 │   │   ├── network/              # ネットワーク処理モジュール
 │   │   ├── utils/                # ユーティリティ (バイナリ処理等)
@@ -198,6 +201,26 @@ Npcap SDK は以下のいずれかの方法で配置してください。
 | `[binary]` | `min_string_len` | 抽出対象とする最小文字列長 |
 | `[binary]` | `magic_bytes_len` | 先頭マジックバイトの取得長 |
 | `[binary]` | `max_flag_candidates` | 抽出する flag 候補の最大件数 |
+| `[agent]` | `default_base_url` | AI Assistant の既定 Provider Endpoint (Base URL) |
+| `[agent]` | `default_model` | AI Assistant の既定モデル名 |
+| `[agent]` | `timeout_ms` | LLM API リクエストのタイムアウト (ms) |
+| `[agent]` | `max_context_chars` | LLM へ送信する CTF コンテキストの最大文字数 |
+
+## AI Assistant (CTF Agent) 設定
+
+CTF Workspace (`/ctf`) 内の **AI Assistant (CTF Agent)** パネルから、OpenAI 互換の Chat Completions API を利用できます。
+
+1. **設定の登録・更新・削除**
+   - `Provider Endpoint (Base URL)`: 既定は `https://api.openai.com/v1`。Base URL を変更することで OpenAI 互換プロバイダーやローカル LLM（例: Ollama `http://localhost:11434/v1`）も利用できます。
+   - `Model`: 利用するモデル名（例: `gpt-4o-mini`、`llama3.1` など）。
+   - `API Key`: パネルから登録・更新・削除できます（`localhost` / `127.0.0.1` のローカル LLM の場合は空欄でも利用可能です）。
+2. **API キーの安全な保存**
+   - API キーは OS の資格情報ストア（macOS Keychain / Windows Credential Manager / Linux Secret Service）への保存を優先します。
+   - OS Keyring が利用できない環境では、ユーザー設定ディレクトリ配下に `openssl` を用いた AES-256-GCM 暗号化ファイル（Unix 環境では `0600` 権限）として保存し、平文では保存しません。
+   - API キーの生値は画面・ログ・リポジトリ・PR へ出力しません（画面上はマスク済みヒントのみ表示）。
+3. **利用範囲と安全制約**
+   - AI Assistant は Workspace メモ・解析対象テキスト・自動検出候補・操作履歴をもとにした**分析・変換候補の提案・次の調査手順・flag 候補の解釈・writeup 記録支援**のみを行います。
+   - ネットワーク攻撃や ARP Spoof 等の攻撃処理を AI が自動実行する機能は含まれません。
 
 ## セキュリティ設定変更後の確認手順
 

@@ -26,6 +26,16 @@ describe("README consistency", () => {
     assert.match(readme, /udp_probe_target/);
     assert.match(readme, /enable_external_cli_fallback/);
     assert.match(readme, /prefer_rust_implementation/);
+    assert.match(readme, /default_base_url/);
+    assert.match(readme, /default_model/);
+    assert.match(readme, /max_context_chars/);
+  });
+
+  it("AI Assistant の設定と安全制約が README に記載されていること", () => {
+    assert.match(readme, /AI Assistant \(CTF Agent\)/);
+    assert.match(readme, /OpenAI 互換/);
+    assert.match(readme, /AES-256-GCM/);
+    assert.match(readme, /自動実行/);
   });
 
   it("権限設定の説明が現行実装と一致していること", () => {

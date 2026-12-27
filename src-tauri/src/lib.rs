@@ -1,3 +1,4 @@
+mod agent;
 mod commands;
 mod config;
 mod error;
@@ -44,6 +45,11 @@ pub fn run() {
             commands::arp_spoof::get_arp_spoof_status,
             commands::binary::read_binary_file,
             commands::ctf::write_ctf_writeup,
+            commands::agent::get_agent_settings,
+            commands::agent::save_agent_settings,
+            commands::agent::delete_agent_api_key,
+            commands::agent::reset_agent_settings,
+            commands::agent::ask_ctf_agent,
             commands::npcap::check_npcap,
             commands::web_check::web_check,
         ])

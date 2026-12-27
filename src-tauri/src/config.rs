@@ -13,6 +13,8 @@ pub struct AppConfig {
     pub paths: PathsConfig,
     #[serde(default)]
     pub binary: BinaryConfig,
+    #[serde(default)]
+    pub agent: AgentConfig,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -63,6 +65,14 @@ pub struct BinaryConfig {
     pub min_string_len: usize,
     pub magic_bytes_len: usize,
     pub max_flag_candidates: usize,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+pub struct AgentConfig {
+    pub default_base_url: String,
+    pub default_model: String,
+    pub timeout_ms: u64,
+    pub max_context_chars: usize,
 }
 
 impl AppConfig {
@@ -121,6 +131,7 @@ impl Default for AppConfig {
                 pcap_filename: "arper.pcap".to_string(),
             },
             binary: BinaryConfig::default(),
+            agent: AgentConfig::default(),
         }
     }
 }
@@ -135,6 +146,17 @@ impl Default for BinaryConfig {
             min_string_len: 4,
             magic_bytes_len: 16,
             max_flag_candidates: 50,
+        }
+    }
+}
+
+impl Default for AgentConfig {
+    fn default() -> Self {
+        Self {
+            default_base_url: "https://api.openai.com/v1".to_string(),
+            default_model: "gpt-4o-mini".to_string(),
+            timeout_ms: 60_000,
+            max_context_chars: 16_000,
         }
     }
 }

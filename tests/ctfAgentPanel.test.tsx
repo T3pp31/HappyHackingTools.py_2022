@@ -1,0 +1,191 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import React from "react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { createCtfWorkspace } from "../src/features/ctf/history";
+
+const mockInvoke = vi.hoisted(() => vi.fn());
+
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke: (...args: unknown[]) => mockInvoke(...args),
+}));
+
+const { CtfAgentPanel } = await import("../src/components/ctf/CtfAgentPanel");
+
+describe("CtfAgentPanel", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  afterEach(() => {
+    cleanup();
+  });
+
+  it("設定の取得・保存・APIキー削除・初期化を適切なTauriコマンドで呼ぶこと", async () => {
+    mockInvoke
+      .mockResolvedValueOnce({
+        base_url: "https://api.openai.com/v1",
+        model: "gpt-4o-mini",
+        has_api_key: false,
+        api_key_hint: null,
+        storage_backend: "none",
+      })
+      .mockResolvedValueOnce({
+        base_url: "http://localhost:11434/v1",
+        model: "llama3.1",
+        has_api_key: true,
+        api_key_hint: "sk-...9876",
+        storage_backend: "os-keyring",
+      })
+      .mockResolvedValueOnce({
+        base_url: "http://localhost:11434/v1",
+        model: "llama3.1",
+        has_api_key: false,
+        api_key_hint: null,
+        storage_backend: "none",
+      })
+      .mockResolvedValueOnce({
+        base_url: "https://api.openai.com/v1",
+        model: "gpt-4o-mini",
+        has_api_key: false,
+        api_key_hint: null,
+        storage_backend: "none",
+      });
+
+    render(
+      <CtfAgentPanel
+        workspace={createCtfWorkspace("Demo CTF")}
+        inputText="ZmxhZ3tkZW1vfQ=="
+        detectedCandidates={[{ kind: "Base64らしい文字列", values: ["ZmxhZ3tkZW1vfQ=="] }]}
+        latestTransformName={null}
+        latestTransformOutput={null}
+        onSelectTransform={vi.fn()}
+        onRecordAdvice={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("get_agent_settings");
+    });
+
+    fireEvent.change(screen.getByLabelText("Provider Endpoint (Base URL)"), {
+      target: { value: "http://localhost:11434/v1" },
+    });
+    fireEvent.change(screen.getByLabelText("Model"), {
+      target: { value: "llama3.1" },
+    });
+    fireEvent.change(screen.getByLabelText("API Key"), {
+      target: { value: "sk-test-secret-9876" },
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "設定を保存" }));
+
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("save_agent_settings", {
+        baseUrl: "http://localhost:11434/v1",
+        model: "llama3.1",
+        apiKey: "sk-test-secret-9876",
+      });
+    });
+
+    expect(await screen.findByText(/設定済み \(sk-\.\.\.9876\)/)).toBeTruthy();
+    expect((screen.getByLabelText("API Key") as HTMLInputElement).value).toBe("");
+
+    fireEvent.click(screen.getByRole("button", { name: "APIキーを削除" }));
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("delete_agent_api_key");
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "設定を初期化" }));
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("reset_agent_settings");
+    });
+  });
+
+  it("CTFコンテキスト付きでask_ctf_agentを呼び、変換選択と操作履歴記録ができること", async () => {
+    const onSelectTransform = vi.fn();
+    const onRecordAdvice = vi.fn();
+
+    mockInvoke
+      .mockResolvedValueOnce({
+        base_url: "https://api.openai.com/v1",
+        model: "gpt-4o-mini",
+        has_api_key: true,
+        api_key_hint: "sk-...abcd",
+        storage_backend: "encrypted-file",
+      })
+      .mockResolvedValueOnce({
+        model: "gpt-4o-mini",
+        summary: "Base64デコードを試すとflag候補が得られる可能性が高いです。",
+        suggested_transforms: [
+          {
+            transform_id: "base64-decode",
+            label: "Base64 Decode",
+            reason: "末尾に==パディングがあるため",
+          },
+        ],
+        next_steps: ["変換パネルでBase64 Decodeを実行する"],
+        flag_interpretations: [
+          {
+            candidate: "flag{demo}",
+            assessment: "標準的なflag形式に一致します。",
+          },
+        ],
+        notes_for_writeup: "Base64デコードでflagを抽出",
+        raw_reply: "{}",
+      });
+
+    render(
+      <CtfAgentPanel
+        workspace={createCtfWorkspace("Base64 Challenge")}
+        inputText="ZmxhZ3tkZW1vfQ=="
+        detectedCandidates={[{ kind: "Base64らしい文字列", values: ["ZmxhZ3tkZW1vfQ=="] }]}
+        latestTransformName={null}
+        latestTransformOutput={null}
+        onSelectTransform={onSelectTransform}
+        onRecordAdvice={onRecordAdvice}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("get_agent_settings");
+    });
+
+    fireEvent.change(screen.getByLabelText("AIへの相談内容"), {
+      target: { value: "この入力の解き方を教えて" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "AIに相談" }));
+
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith(
+        "ask_ctf_agent",
+        expect.objectContaining({
+          request: expect.objectContaining({
+            prompt: "この入力の解き方を教えて",
+            context: expect.objectContaining({
+              challenge_name: "Base64 Challenge",
+              input_text: "ZmxhZ3tkZW1vfQ==",
+            }),
+          }),
+        }),
+      );
+    });
+
+    expect(
+      await screen.findByText("Base64デコードを試すとflag候補が得られる可能性が高いです。"),
+    ).toBeTruthy();
+    expect(screen.getByText("変換パネルでBase64 Decodeを実行する")).toBeTruthy();
+    expect(screen.getByText("flag{demo}")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "この変換を選択" }));
+    expect(onSelectTransform).toHaveBeenCalledWith("base64-decode");
+
+    fireEvent.click(screen.getByRole("button", { name: "操作履歴に記録" }));
+    expect(onRecordAdvice).toHaveBeenCalledWith(
+      expect.objectContaining({
+        name: "AI Assistant (gpt-4o-mini)",
+        inputSummary: "この入力の解き方を教えて",
+      }),
+    );
+    expect(screen.getByRole("button", { name: "操作履歴に記録済み" })).toBeTruthy();
+  });
+});
