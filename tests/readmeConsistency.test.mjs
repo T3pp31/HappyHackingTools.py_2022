@@ -4,7 +4,9 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 
 const README_PATH = resolve(import.meta.dirname, "..", "README.md");
+const PACKAGE_JSON_PATH = resolve(import.meta.dirname, "..", "package.json");
 const readme = readFileSync(README_PATH, "utf-8");
+const packageJson = JSON.parse(readFileSync(PACKAGE_JSON_PATH, "utf-8"));
 
 describe("README consistency", () => {
   it("一般利用者向けの Windows 配布導線が記載されていること", () => {
@@ -42,8 +44,14 @@ describe("README consistency", () => {
     assert.match(readme, /node --test tests\/ciWorkflowConsistency\.test\.mjs/);
     assert.match(readme, /node --test tests\/releaseWorkflowConsistency\.test\.mjs/);
     assert.match(readme, /node --test tests\/repoCleanupConsistency\.test\.mjs/);
+    assert.match(readme, /node --test tests\/tauriVersionConsistency\.test\.mjs/);
     assert.match(readme, /cargo test --manifest-path tools\/windows-bootstrapper\/Cargo\.toml/);
     assert.match(readme, /Vitest \/ node:test \/ 補助検証テスト/);
+  });
+
+  it("Node.js 要件が package.json の engines と一致していること", () => {
+    const minimumNodeVersion = packageJson.engines.node.match(/\d+\.\d+\.\d+/)[0];
+    assert.match(readme, new RegExp(`Node\\.js\\*\\* ${minimumNodeVersion.replaceAll(".", "\\.")} 以上`));
   });
 
   it("Npcap 未導入時でも起動は維持する前提が記載されていること", () => {

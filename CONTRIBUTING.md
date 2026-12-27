@@ -5,7 +5,7 @@ HappyHackingTools の開発者向けセットアップ手順です。
 
 ## 前提
 
-- Node.js
+- Node.js 22.13.0 以上
 - Rust 1.77.2 以上
 - Windows で Tauri をビルドする場合は Npcap SDK
 - Linux / macOS では `libpcap`
@@ -50,6 +50,10 @@ Linux / macOS では `libpcap` を先に入れてから依存を解決してく�
 npm ci
 npx tauri dev
 ```
+
+## 依存関係の更新
+
+Tauri の npm package は `~` で固定し、`src-tauri/Cargo.lock` の対応する crate と major/minor を揃えてください。npm package と Rust crate を更新する場合は両者を同時に更新し、`npm run test:consistency` でバージョン整合を確認してください。
 
 ## テスト
 
