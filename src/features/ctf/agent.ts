@@ -9,6 +9,10 @@ import type { CtfTransform, CtfWorkspace } from "./types";
 
 export const MAX_AGENT_HISTORY_EXCHANGES = 8;
 export const MAX_DISPLAYED_AGENT_EXCHANGES = 20;
+export const AGENT_ENDPOINT_MISMATCH_PREFIX = "Agent error: [ENDPOINT_MISMATCH]";
+
+export const isEndpointMismatchError = (message: string): boolean =>
+  message.startsWith(AGENT_ENDPOINT_MISMATCH_PREFIX);
 
 export const isLocalAgentEndpoint = (baseUrl: string): boolean => {
   try {

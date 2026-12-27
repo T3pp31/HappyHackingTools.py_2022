@@ -8,6 +8,7 @@ import {
   findMatchingTransformId,
   formatAgentResponseForHistory,
   formatStorageBackendLabel,
+  isEndpointMismatchError,
   isLocalAgentEndpoint,
   MAX_DISPLAYED_AGENT_EXCHANGES,
 } from "../../features/ctf/agent";
@@ -350,7 +351,7 @@ export const CtfAgentPanel: React.FC<CtfAgentPanelProps> = ({
         return;
       }
       const message = getErrorMessage(error, "AIへの相談に失敗しました。");
-      if (message.includes("ENDPOINT_MISMATCH")) {
+      if (isEndpointMismatchError(message)) {
         invalidateConversation();
         try {
           const reloaded = await invoke<AgentSettingsStatus>("get_agent_settings");

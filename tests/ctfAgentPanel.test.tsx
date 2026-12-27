@@ -386,7 +386,7 @@ describe("CtfAgentPanel", () => {
         raw_reply: "{}",
       })
       .mockRejectedValueOnce(
-        "[ENDPOINT_MISMATCH] 表示中の接続先が最新の保存設定と一致しません。設定を再読み込みして接続先を確認してから再送信してください。",
+        "Agent error: [ENDPOINT_MISMATCH] 表示中の接続先が最新の保存設定と一致しません。設定を再読み込みして接続先を確認してから再送信してください。",
       )
       .mockResolvedValueOnce({
         base_url: "https://api.openai.com/v1",
@@ -440,6 +440,61 @@ describe("CtfAgentPanel", () => {
     expect(await screen.findByText(/外部プロバイダー .* へ送信します/)).toBeTruthy();
     expect(screen.queryByText("ローカルでの初回回答")).toBeNull();
     expect(screen.getByText(/ENDPOINT_MISMATCH/)).toBeTruthy();
+  });
+
+  it("プロバイダーエラー本文にENDPOINT_MISMATCH文字列が含まれても会話履歴を消去しないこと", async () => {
+    mockInvoke
+      .mockResolvedValueOnce({
+        base_url: "http://localhost:11434/v1",
+        model: "llama3.1",
+        has_api_key: false,
+        api_key_hint: null,
+        storage_backend: "none",
+      })
+      .mockResolvedValueOnce({
+        model: "llama3.1",
+        summary: "保持されるべき初回回答",
+        suggested_transforms: [],
+        next_steps: [],
+        flag_interpretations: [],
+        notes_for_writeup: "",
+        raw_reply: "{}",
+      })
+      .mockRejectedValueOnce(
+        "Agent error: LLM API リクエストが失敗しました (HTTP 400): [ENDPOINT_MISMATCH] upstream error text",
+      );
+
+    render(
+      <CtfAgentPanel
+        workspace={createCtfWorkspace("Provider Error CTF")}
+        inputText="sample"
+        detectedCandidates={[]}
+        latestTransformName={null}
+        latestTransformOutput={null}
+        onSelectTransform={vi.fn()}
+        onRecordAdvice={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("get_agent_settings");
+    });
+
+    fireEvent.change(screen.getByLabelText("AIへの相談内容"), {
+      target: { value: "初回質問" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "AIに相談" }));
+    expect(await screen.findByText("保持されるべき初回回答")).toBeTruthy();
+
+    fireEvent.change(screen.getByLabelText("AIへの相談内容"), {
+      target: { value: "2回目質問" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "AIに相談" }));
+
+    expect(await screen.findByText(/upstream error text/)).toBeTruthy();
+    // Conversation history must remain intact and settings must not be reloaded
+    expect(screen.getByText("保持されるべき初回回答")).toBeTruthy();
+    expect(mockInvoke).toHaveBeenCalledTimes(3);
   });
 
   it("送信後にtextareaへ追記した下書きが応答完了時に消えないこと", async () => {

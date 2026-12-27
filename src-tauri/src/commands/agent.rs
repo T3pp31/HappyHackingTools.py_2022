@@ -1,5 +1,6 @@
 use crate::agent::client::{self, CtfAgentRequest, CtfAgentResponse};
 use crate::agent::storage::{AgentSettingsStatus, AgentSettingsStore};
+use crate::error::AppError;
 use crate::AppState;
 use tauri::State;
 
@@ -52,10 +53,11 @@ pub async fn ask_ctf_agent(
         .unwrap_or("")
         .is_empty()
     {
-        return Err(format!(
+        return Err(AppError::Agent(format!(
             "[{}] 送信先エンドポイントが指定されていないためリクエストを拒否しました。設定を再読み込みしてください。",
             client::ENDPOINT_MISMATCH_ERROR_CODE
-        ));
+        ))
+        .to_string());
     }
 
     let credentials = get_store(&state)?
